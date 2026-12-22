@@ -13,7 +13,12 @@ enum NornEnrollmentScopes {
         requestsTerminalSessions: Bool
     ) -> [String] {
         guard capabilities?.isFleetAuthorityOnly != true else {
-            return requestsAPIWrite ? ["api:read", "api:write"] : ["api:read"]
+            var scopes = ["api:read"]
+            if requestsAPIWrite { scopes.append("api:write") }
+            if requestsPlatformOperations && capabilities?.auth.enrollmentScopes?.contains("platform:operate") == true {
+                scopes.append("platform:operate")
+            }
+            return scopes
         }
 
         var scopes = ["api:read", "events:read"]

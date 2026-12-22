@@ -134,6 +134,20 @@ final class NornAppModelTests: XCTestCase {
         XCTAssertFalse(operatorScopes.contains("fleet:operate"))
     }
 
+    func testFleetAuthorityEnrollmentRequestsApprovedPlatformScopeWhenAdvertised() throws {
+        let data = Data(#"{"protocolVersion":1,"serverVersion":"fleet-authority","features":["fleet-authority-only-v1"],"auth":{"scopes":["api:read","api:write","platform:operate"],"websocketBearerHeader":false,"websocketQueryToken":false,"enrollmentScopes":["api:read","api:write","platform:operate"]},"endpoints":{},"authority":"fleet-only"}"#.utf8)
+        let capabilities = try JSONDecoder().decode(NornCapabilities.self, from: data)
+        let scopes = NornEnrollmentScopes.requested(
+            capabilities: capabilities,
+            requestsAPIWrite: true,
+            requestsPlatformOperations: true,
+            requestsHostOperations: true,
+            requestsFleetOperations: true,
+            requestsTerminalSessions: true
+        )
+        XCTAssertEqual(scopes, ["api:read", "api:write", "platform:operate"])
+    }
+
     func testOverviewDrillDownOwnsExactServiceAndOperationSelections() {
         let defaults = UserDefaults(suiteName: #function)!
         defaults.removePersistentDomain(forName: #function)
