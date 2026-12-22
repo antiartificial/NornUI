@@ -281,6 +281,9 @@ struct ServerProfileEditor: View {
                         Label("This authority intentionally omits runtime events and app, host, and release access.", systemImage: "lock.shield")
                             .foregroundStyle(.secondary)
                         Toggle("Request capacity-plan access (api:write)", isOn: $allowAppChanges)
+                        if discoveredCapabilities?.auth.enrollmentScopes?.contains("platform:operate") == true {
+                            Toggle("Approve Fleet controller plans (platform:operate)", isOn: $allowPlatformOperations)
+                        }
                     } else {
                         Toggle("Manage apps and recovery", isOn: $allowAppChanges)
                         Toggle("Run platform maintenance", isOn: $allowPlatformOperations)
@@ -353,7 +356,9 @@ struct ServerProfileEditor: View {
                     return
                 }
                 if capabilities.isFleetAuthorityOnly {
-                    allowPlatformOperations = false
+                    if capabilities.auth.enrollmentScopes?.contains("platform:operate") != true {
+                        allowPlatformOperations = false
+                    }
                     allowHostOperations = false
                     allowFleetOperations = false
                     allowTerminalSessions = false

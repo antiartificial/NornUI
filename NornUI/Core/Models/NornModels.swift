@@ -160,6 +160,7 @@ nonisolated struct NornCapabilities: Codable, Hashable, Sendable {
         var scopes: [String]
         var websocketBearerHeader: Bool
         var websocketQueryToken: Bool
+        var enrollmentScopes: [String]? = nil
         var principal: Principal? = nil
     }
 
