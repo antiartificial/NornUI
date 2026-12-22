@@ -268,7 +268,9 @@ struct ServerProfileEditor: View {
             }
             .padding(.vertical, 6)
         } else {
-            DisclosureGroup("Requested access") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Requested access")
+                    .font(.headline)
                 VStack(alignment: .leading, spacing: 8) {
                     Label(
                         discoveredCapabilities?.isFleetAuthorityOnly == true
