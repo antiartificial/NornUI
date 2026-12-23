@@ -487,10 +487,10 @@ private struct FleetPlanJourney: View {
     private var recordedReviewURL: URL? { safeFleetRunnerURL(reviewOperation?.payload?["url"]?.stringValue) }
     private var recordedApplyURL: URL? { safeFleetRunnerURL(applyOperation?.payload?["url"]?.stringValue) }
     private var mayCreateReview: Bool {
-        canUseGitHub && reviewOperation == nil && applyOperation == nil && checkpoints.isEmpty && !isComplete
+        canUseGitHub && runnerAttempt == nil && reviewOperation == nil && applyOperation == nil && checkpoints.isEmpty && !isComplete
     }
     private var mayDispatchApply: Bool {
-        canUseGitHub && reviewOperation != nil && applyOperation == nil && checkpoints.isEmpty && !isComplete
+        canUseGitHub && runnerAttempt == nil && reviewOperation != nil && applyOperation == nil && checkpoints.isEmpty && !isComplete
     }
     private var safeRunnerURL: URL? {
         safeFleetRunnerURL(runnerAttempt?.workflowURL?.absoluteString)
@@ -537,8 +537,8 @@ private struct FleetPlanJourney: View {
                     } else if let workflowURL {
                         Link(destination: workflowURL) { Label("View Protected Runner", systemImage: "arrow.up.right.square") }
                     }
-					if let safeRunnerURL, (runnerAttempt?.status == .failed || runnerAttempt?.status == .abandoned) {
-						Link(destination: safeRunnerURL) { Label("Retry in Protected Runner", systemImage: "arrow.clockwise.circle") }
+					if let safeRunnerURL, (runnerAttempt?.status == .failed || runnerAttempt?.status == .abandoned || runnerAttempt?.status == .canceled) {
+						Link(destination: safeRunnerURL) { Label("Review Runner Failure", systemImage: "exclamationmark.circle") }
 					} else if let safeRunnerURL, runnerAttempt?.status.isActive == true {
 						Link(destination: safeRunnerURL) { Label("View Active Runner", systemImage: "arrow.up.right.square") }
 					}
@@ -549,7 +549,7 @@ private struct FleetPlanJourney: View {
                     Text("Dispatch is durable handoff proof, not proof that the runner is active. The next phase remains pending until a protected runner registers and heartbeats.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if progress.state == .blocked {
-                    Text("A failed or abandoned attempt blocks later phases. Retry launches in the protected runner, which registers the next numbered attempt without moving provider credentials into Norn.")
+                    Text("Review the attempt, target fence, and provider state before retrying. Later phases remain blocked until recovery is admitted.")
                         .font(.caption).foregroundStyle(.orange)
                 } else if runnerAttempt?.status.isActive == true {
                     Text("Runner phases advance only from protected workflow evidence.")

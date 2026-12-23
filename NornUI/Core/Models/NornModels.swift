@@ -840,10 +840,22 @@ nonisolated struct NornFleetPlanProgress: Hashable, Sendable {
         let currentDesired = payload["current"]?.objectValue?["desired"]?.intValue
         let proposedDesired = payload["proposed"]?.objectValue?["desired"]?.intValue
         let requiresDrain = action == "replace" || (action == "scale" && (proposedDesired ?? 0) < (currentDesired ?? 0))
-        let phases = requiresDrain
+        var phases = requiresDrain
             ? Self.orderedPhases
             : Self.orderedPhases.filter { !Self.destructiveOnlyPhases.contains($0) }
-        let newestByPhase = Dictionary(grouping: reconciliations) { $0.payload?["phase"]?.stringValue ?? "" }
+        let protectedFields = ["protectedApplyPrestate", "protectedApplyTransitionRule", "protectedFleetApplyPrestate", "protectedFleetApplyRule"]
+        let hasProtectedPostchange = protectedFields.contains { key in
+            guard let value = payload[key] else { return false }
+            return value != .null
+        } || runnerAttempt?.currentPhase == "postchange_verified"
+            || reconciliations.contains { $0.payload?["phase"]?.stringValue == "postchange_verified" }
+        if hasProtectedPostchange, let complete = phases.firstIndex(of: "complete") {
+            phases.insert("postchange_verified", at: complete)
+        }
+        let currentEvidence = runnerAttempt.map { attempt in
+            reconciliations.filter { $0.payload?["attemptId"]?.stringValue == attempt.id }
+        } ?? reconciliations
+        let newestByPhase = Dictionary(grouping: currentEvidence) { $0.payload?["phase"]?.stringValue ?? "" }
             .mapValues { $0.max(by: { $0.updatedAt < $1.updatedAt })! }
 
         var failureSeen = false

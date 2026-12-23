@@ -96,6 +96,30 @@ final class ProvisioningStateTests: XCTestCase {
         XCTAssertEqual(progress.checkpoints.first { $0.phase == "nodes_configured" }?.state, .blocked)
     }
 
+    func testProtectedPostchangeFailureIsVisibleAndBlocksCompletion() {
+        let plan = operation(id: "protected", status: .succeeded, payload: ["protectedApplyPrestate": .object([:])])
+        let attempt = runnerAttempt(status: .failed, phase: "postchange_verified")
+        let progress = NornFleetPlanProgress(plan: plan, reconciliations: [], runnerAttempt: attempt)
+        XCTAssertEqual(progress.checkpoints.first { $0.phase == "postchange_verified" }?.state, .failed)
+        XCTAssertEqual(progress.checkpoints.first { $0.phase == "complete" }?.state, .blocked)
+    }
+
+    func testObservedPostchangeIsVisibleWithoutPlanDetails() {
+        let plan = operation(id: "plan", status: .succeeded, payload: [:])
+        let progress = NornFleetPlanProgress(plan: plan, reconciliations: [checkpoint(phase: "postchange_verified", status: .succeeded, offset: 1)])
+        XCTAssertEqual(progress.checkpoints.first { $0.phase == "postchange_verified" }?.state, .completed)
+    }
+
+    func testPreviousAttemptCompletionDoesNotHideCurrentFailure() {
+        let plan = operation(id: "plan", status: .succeeded, payload: [:])
+        var old = checkpoint(phase: "complete", status: .succeeded, offset: 1)
+        old.payload?["attemptId"] = .string("old-attempt")
+        let attempt = runnerAttempt(status: .failed, phase: "nodes_configured")
+        let progress = NornFleetPlanProgress(plan: plan, reconciliations: [old], runnerAttempt: attempt)
+        XCTAssertEqual(progress.state, .blocked)
+        XCTAssertEqual(progress.checkpoints.first { $0.phase == "complete" }?.state, .blocked)
+    }
+
     func testRunningAttemptUsesServerElapsedAndRemainingWithoutRecomputingItsRange() {
         var attempt = runnerAttempt(status: .running, phase: "nodes_configured")
         attempt.timing = timing(elapsedMs: 600_000, remaining: .init(lowMs: 0, highMs: 240_000))
