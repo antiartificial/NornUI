@@ -72,18 +72,31 @@ struct CreateAppSheet: View {
             }
 
             HStack {
+                if isWorking {
+                    ProgressView().controlSize(.small)
+                } else if source == .repository, let review, !isReviewStale {
+                    if let rehearsal {
+                        Text(rehearsal.status.rawValue.capitalized + " · Active " + rehearsal.activeRevision.prefix(8))
+                            .font(.callout.monospacedDigit())
+                    } else {
+                        Text(reviewReceipt?.status.rawValue.capitalized ?? (review.isReady ? "Ready for review" : "Needs attention"))
+                            .foregroundStyle(.secondary)
+                    }
+                    if reviewReceipt?.status != .pending {
+                        Button("Refresh Status") { refreshReviewStatus() }.buttonStyle(.link)
+                    }
+                }
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(isWorking)
                 if source == .blank {
                     Button("Create Draft") { createBlankDraft() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!isBlankValid || isWorking || !canCreate)
                         .help(canCreate ? "Create a disabled app draft" : "Requires authenticated api:write and the app-creation capability")
                 } else {
-                    Button(review == nil ? "Review Repository" : "Refresh Review") { createReview() }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!isRepositoryValid || isWorking || !canCreate)
-                        .help(canCreate ? "Ask this Norn server to analyze the repository" : "Requires authenticated api:write and the app-creation capability")
+                    repositoryAction
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isWorking || !canCreate)
                 }
             }
         }
@@ -93,6 +106,50 @@ struct CreateAppSheet: View {
         .onChange(of: profileID) { _, _ in invalidateAndDismiss() }
         .onChange(of: canCreate) { _, _ in invalidateAndDismiss() }
         .onChange(of: source) { _, _ in errorMessage = nil }
+    }
+
+    private func changeSource() {
+        review = nil
+        reviewReceipt = nil
+        rehearsal = nil
+        isReviewStale = false
+        ref = "main"
+        dockerfileMappings = [:]
+        selectedWorkloads = []
+        errorMessage = nil
+        resumeID = ""
+    }
+
+    @ViewBuilder
+    private var repositoryAction: some View {
+        if let review {
+            if isReviewStale {
+                Button("Review Changes") { createReview() }.disabled(!isRepositoryValid)
+            } else if !review.isLocal || !review.isReady {
+                Button("Recheck Readiness") { createReview() }.disabled(!isRepositoryValid)
+            } else {
+                switch reviewReceipt?.status {
+                case nil:
+                    Button("Request Approval") { performReviewAction(.request) }
+                        .disabled(!canRequestApproval(review))
+                case .pending:
+                    Button("Check Approval Status") { refreshReviewStatus() }
+                case .approved:
+                    Button("Submit Local Dry Run") { performReviewAction(.submit) }
+                        .disabled(!canSubmitDryRun(review))
+                case .rehearsed:
+                    Button("Refresh Rehearsal Result") { refreshRehearsal(review) }
+                case .rejected:
+                    Button("Change Source") { changeSource() }
+                }
+            }
+        } else if !resumeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button("Resume Review") { resumeReview() }
+        } else {
+            Button("Review Repository") { createReview() }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!isRepositoryValid)
+        }
     }
 
     private var blankForm: some View {
@@ -116,23 +173,11 @@ struct CreateAppSheet: View {
             TextField("Branch or full SHA", text: $ref, prompt: Text("main")).disabled(review != nil)
 
             if let review {
-                Button("Change source") {
-                    self.review = nil
-                    reviewReceipt = nil
-                    rehearsal = nil
-                    isReviewStale = false
-                    ref = "main"
-                    dockerfileMappings = [:]
-                    selectedWorkloads = []
-                }.disabled(isWorking)
+                Button("Change source") { changeSource() }.disabled(isWorking)
                 reviewDetails(review)
             } else {
                 LabeledContent("Resume review") {
-                    HStack {
-                        TextField("Review ID", text: $resumeID).textFieldStyle(.roundedBorder)
-                        Button("Resume") { resumeReview() }
-                            .disabled(resumeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWorking || !canCreate)
-                    }
+                    TextField("Review ID", text: $resumeID).textFieldStyle(.roundedBorder)
                 }
             }
         }
@@ -211,7 +256,7 @@ struct CreateAppSheet: View {
                 Label("Resolve the blockers and refresh readiness. Verification follows the local dry run.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             } else if isReviewStale {
-                Label("Workload selections changed. Refresh the review before requesting approval.", systemImage: "arrow.clockwise.circle")
+                Label("Workload selections changed. Review changes before requesting approval.", systemImage: "arrow.clockwise.circle")
                     .foregroundStyle(.orange)
             }
 
@@ -228,15 +273,6 @@ struct CreateAppSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            HStack {
-                Button("Request Approval") { performReviewAction(.request) }
-                    .disabled(!canRequestApproval(review))
-                Button("Refresh Status") { refreshReviewStatus() }
-                    .disabled(isWorking || isReviewStale)
-                Button("Submit Local Dry Run") { performReviewAction(.submit) }
-                    .disabled(!canSubmitDryRun(review))
-            }
-
             if reviewReceipt?.status == .rehearsed {
                 rehearsalDetails(review)
             }
@@ -248,8 +284,6 @@ struct CreateAppSheet: View {
         Label("Local simulation only. This result does not describe a real rollout or deployment.", systemImage: "desktopcomputer")
             .foregroundStyle(.secondary)
 
-        Button("Refresh Rehearsal Result") { refreshRehearsal(review) }
-            .disabled(isWorking || isReviewStale)
 
         if let rehearsal {
             LabeledContent("Rehearsal status", value: rehearsal.status.rawValue.capitalized.replacingOccurrences(of: "-", with: " "))
@@ -365,7 +399,14 @@ struct CreateAppSheet: View {
         isWorking = true
         errorMessage = nil
         Task {
-            if let result = await onResumeReview(id, context) { apply(result) }
+            if let result = await onResumeReview(id, context) {
+                apply(result)
+                if let receipt = await onReviewStatus(result.id, context),
+                   receipt.digest == result.digest, receipt.reviewId == result.id,
+                   review?.id == result.id, !isReviewStale {
+                    reviewReceipt = receipt
+                }
+            }
             else { errorMessage = "The saved review could not be loaded. Review the server message and try again." }
             isWorking = false
         }
@@ -453,7 +494,7 @@ struct CreateAppSheet: View {
                 reviewReceipt = receipt
                 rehearsal = nil
             } else {
-                errorMessage = "The review action conflicted with the current digest or could not be completed. Refresh the review before retrying."
+                errorMessage = "The review action conflicted with the current digest or could not be completed. Refresh status before retrying."
             }
             isWorking = false
         }
@@ -463,7 +504,7 @@ struct CreateAppSheet: View {
         switch receipt.status {
         case .pending: "Awaiting a decision from an independent administrator in the web review."
         case .approved: "Approved for one local dry-run submission. No deployment is authorized."
-        case .rejected: "The administrator rejected this digest. Refresh the review after addressing the decision."
+        case .rejected: "The administrator rejected this digest. Change the source to address the decision."
         case .rehearsed: "The local rehearsal was recorded. No deployment was performed."
         }
     }
