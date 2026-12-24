@@ -729,6 +729,42 @@ final class NornClientTests: XCTestCase {
         }
     }
 
+    func testLaunchReviewStatusUsesAuthenticatedStatusRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "pending", reviewID: "review one"))
+        }
+
+        let receipt = try await makeClient().launchReviewStatus(id: "review one")
+
+        XCTAssertEqual(receipt.status, .pending)
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review%20one/status")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+    }
+
+    func testLaunchReviewActionSendsDigestAndIdempotencyKey() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "approved"))
+        }
+
+        let receipt = try await makeClient().performLaunchReviewAction(
+            id: "review-1",
+            request: .init(action: .request, digest: "sha256:abc"),
+            idempotencyKey: "launch-request-1"
+        )
+
+        XCTAssertEqual(receipt.status, .approved)
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review-1/actions")
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "POST")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"), "launch-request-1")
+        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: String])
+        XCTAssertEqual(payload, ["action": "request", "digest": "sha256:abc"])
+    }
+
 	func testCompatibilityRuntimeObservabilityUsesLogsAndRestartRoutes() async throws {
 		let recorder = RequestRecorder()
 		NornURLProtocol.setHandler { request in
@@ -1098,6 +1134,12 @@ final class NornClientTests: XCTestCase {
     private static func operationJSON(timestamp: String) -> String {
         """
         {"id":"op-1","kind":"platform.upgrade","status":"queued","startedAt":"\(timestamp)","updatedAt":"\(timestamp)","payload":{"mode":"proxy","drainMode":"wait"}}
+        """
+    }
+
+    private static func launchReceiptJSON(status: String, reviewID: String = "review-1") -> String {
+        """
+        {"reviewId":"\(reviewID)","digest":"sha256:abc","status":"\(status)","requester":"operator-1","decider":"admin-1","updatedAt":"2026-12-24T18:30:00Z"}
         """
     }
 

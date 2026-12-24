@@ -64,4 +64,43 @@ nonisolated struct NornLaunchReview: Codable, Hashable, Sendable {
     var blockingFindings: [NornLaunchFinding] {
         (scenario.readiness.findings + scenario.verification.findings).filter(\.blocksReview)
     }
+
+    var isReady: Bool {
+        blockingFindings.isEmpty
+            && scenario.readiness.status.lowercased() == "ready"
+            && ["unknown", "verified"].contains(scenario.verification.status.lowercased())
+    }
+
+    var isLocal: Bool {
+        scenario.plan.intent.environment.lowercased() == "local"
+    }
+}
+
+nonisolated enum NornLaunchReviewAction: String, Codable, Hashable, Sendable {
+    case request
+    case approve
+    case reject
+    case submit
+}
+
+nonisolated struct NornLaunchReviewActionRequest: Codable, Hashable, Sendable {
+    var action: NornLaunchReviewAction
+    var digest: String
+}
+
+nonisolated struct NornLaunchReviewReceipt: Codable, Hashable, Sendable {
+    nonisolated enum Status: String, Codable, Hashable, Sendable {
+        case pending
+        case approved
+        case rejected
+        case rehearsed
+    }
+
+    var reviewId: String
+    var digest: String
+    var status: Status
+    var requester: String
+    var decider: String?
+    var operationId: String?
+    var updatedAt: String
 }

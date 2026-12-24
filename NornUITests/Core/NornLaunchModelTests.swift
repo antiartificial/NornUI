@@ -30,6 +30,30 @@ final class NornLaunchModelTests: XCTestCase {
         XCTAssertEqual((object["mappings"] as? [String: String])?["api"], "services/api/Dockerfile")
     }
 
+    func testReviewRequiresReadyAssessmentsAndLocalEnvironment() throws {
+        var review = try JSONDecoder().decode(NornLaunchReview.self, from: Data(Self.readyReviewJSON.utf8))
+
+        XCTAssertTrue(review.isReady)
+        XCTAssertTrue(review.isLocal)
+
+        review.scenario.verification.status = "failed"
+        XCTAssertFalse(review.isReady)
+        review.scenario.verification.status = "verified"
+        XCTAssertTrue(review.isReady)
+        review.scenario.plan.intent.environment = "staging"
+        XCTAssertFalse(review.isLocal)
+    }
+
+    func testReceiptDecodesAllApprovalStatesAndStringTimestamp() throws {
+        for status in NornLaunchReviewReceipt.Status.allTestValues {
+            let json = #"{"reviewId":"review-1","digest":"sha256:abc","status":"\#(status.rawValue)","requester":"operator-1","updatedAt":"2026-12-24T18:30:00Z"}"#
+            let receipt = try JSONDecoder().decode(NornLaunchReviewReceipt.self, from: Data(json.utf8))
+
+            XCTAssertEqual(receipt.status, status)
+            XCTAssertEqual(receipt.updatedAt, "2026-12-24T18:30:00Z")
+        }
+    }
+
     static let reviewJSON = """
     {
       "id":"review-1",
@@ -47,4 +71,14 @@ final class NornLaunchModelTests: XCTestCase {
       "candidates":["api"]
     }
     """
+
+    static let readyReviewJSON = reviewJSON
+        .replacingOccurrences(of: "\"environment\":\"development\"", with: "\"environment\":\"local\"")
+        .replacingOccurrences(of: "\"status\":\"blocked\"", with: "\"status\":\"ready\"")
+        .replacingOccurrences(of: "\"status\":\"pending\"", with: "\"status\":\"unknown\"")
+        .replacingOccurrences(of: "\"severity\":\"block\"", with: "\"severity\":\"info\"")
+}
+
+private extension NornLaunchReviewReceipt.Status {
+    static let allTestValues: [Self] = [.pending, .approved, .rejected, .rehearsed]
 }

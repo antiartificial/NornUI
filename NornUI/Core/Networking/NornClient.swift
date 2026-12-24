@@ -310,6 +310,31 @@ actor NornClient: NornClientProtocol {
 		return try Self.validatedLaunchReview(response)
 	}
 
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewReceipt {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchReviewReceipt = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/status")
+		return try Self.validatedLaunchReceipt(response, reviewID: value)
+	}
+
+	func performLaunchReviewAction(
+		id: String,
+		request: NornLaunchReviewActionRequest,
+		idempotencyKey: String
+	) async throws -> NornLaunchReviewReceipt {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		guard !key.isEmpty, key.count <= 200 else { throw NornClientError.invalidIdempotencyKey }
+		let response: NornLaunchReviewReceipt = try await perform(
+			path: "api/v1/launch/reviews/\(value.pathComponentEncoded)/actions",
+			method: "POST",
+			body: Self.encoder.encode(request),
+			idempotencyKey: key
+		)
+		return try Self.validatedLaunchReceipt(response, reviewID: value, digest: request.digest)
+	}
+
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt {
 		struct Body: Encodable { let enabled: Bool }
 		return try await perform(path: "api/v1/apps/\(app.pathComponentEncoded)/deployment", method: "PUT", body: Self.encoder.encode(Body(enabled: enabled)))
@@ -683,6 +708,20 @@ actor NornClient: NornClientProtocol {
 			throw NornClientError.invalidResponse
 		}
 		return review
+	}
+
+	private nonisolated static func validatedLaunchReceipt(
+		_ receipt: NornLaunchReviewReceipt,
+		reviewID: String,
+		digest: String? = nil
+	) throws -> NornLaunchReviewReceipt {
+		guard receipt.reviewId == reviewID,
+			  digest.map({ receipt.digest == $0 }) ?? !receipt.digest.isEmpty,
+			  !receipt.requester.isEmpty,
+			  ISO8601DateFormatter().date(from: receipt.updatedAt) != nil else {
+			throw NornClientError.invalidResponse
+		}
+		return receipt
 	}
 
     private nonisolated static func httpError(response: HTTPURLResponse, body: Data) -> NornClientError {

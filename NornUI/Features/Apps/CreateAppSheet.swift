@@ -23,6 +23,8 @@ struct CreateAppSheet: View {
     @State private var selectedWorkloads = Set<String>()
     @State private var dockerfileMappings: [String: String] = [:]
     @State private var review: NornLaunchReview?
+    @State private var reviewReceipt: NornLaunchReviewReceipt?
+    @State private var isReviewStale = false
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var mutationGate = NornProfileBoundMutationGate<NornCreateAppRequest>()
@@ -30,6 +32,8 @@ struct CreateAppSheet: View {
     let onCreate: (NornCreateAppRequest, NornMutationContext) async -> Bool
     let onReview: (NornLaunchReviewRequest, NornMutationContext) async -> NornLaunchReview?
     let onResumeReview: (String, NornMutationContext) async -> NornLaunchReview?
+    let onReviewStatus: (String, NornMutationContext) async -> NornLaunchReviewReceipt?
+    let onReviewAction: (String, String, NornLaunchReviewAction, String, NornMutationContext) async -> NornLaunchReviewReceipt?
 
     private var normalizedName: String {
         name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
@@ -112,6 +116,8 @@ struct CreateAppSheet: View {
             if let review {
                 Button("Change source") {
                     self.review = nil
+                    reviewReceipt = nil
+                    isReviewStale = false
                     ref = "main"
                     dockerfileMappings = [:]
                     selectedWorkloads = []
@@ -163,7 +169,10 @@ struct CreateAppSheet: View {
                     if !review.candidates.isEmpty {
                         Menu("Choose Dockerfile") {
                             ForEach(review.candidates, id: \.self) { path in
-                                Button(path) { dockerfileMappings[workload.name] = path }
+                                Button(path) {
+                                    dockerfileMappings[workload.name] = path
+                                    markReviewStale()
+                                }
                             }
                         }.disabled(!selectedWorkloads.contains(workload.name))
                     }
@@ -187,6 +196,44 @@ struct CreateAppSheet: View {
                 }
             }
         }
+
+        Section("Local dry run") {
+            Label("This flow rehearses the reviewed plan locally. It never deploys or queues a runner.", systemImage: "lock.shield")
+                .foregroundStyle(.secondary)
+
+            if !review.isLocal {
+                Label("Dry-run submission is limited to reviews whose environment is local.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if !review.isReady {
+                Label("Resolve the blockers and refresh readiness. Verification follows the local dry run.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if isReviewStale {
+                Label("Workload selections changed. Refresh the review before requesting approval.", systemImage: "arrow.clockwise.circle")
+                    .foregroundStyle(.orange)
+            }
+
+            if let receipt = reviewReceipt {
+                LabeledContent("Approval status", value: receipt.status.rawValue.capitalized)
+                LabeledContent("Updated", value: receipt.updatedAt)
+                if let decider = receipt.decider { LabeledContent("Decider", value: decider) }
+                if let operationID = receipt.operationId {
+                    LabeledContent("Dry-run operation", value: operationID).textSelection(.enabled)
+                }
+                Text(receiptMessage(receipt)).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("No approval status has been loaded for this review.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("Request Approval") { performReviewAction(.request) }
+                    .disabled(!canRequestApproval(review))
+                Button("Refresh Status") { refreshReviewStatus() }
+                    .disabled(isWorking || isReviewStale)
+                Button("Submit Local Dry Run") { performReviewAction(.submit) }
+                    .disabled(!canSubmitDryRun(review))
+            }
+        }
     }
 
     private func workloadSelectionBinding(_ name: String) -> Binding<Bool> {
@@ -194,6 +241,7 @@ struct CreateAppSheet: View {
             get: { selectedWorkloads.contains(name) },
             set: { selected in
                 if selected { selectedWorkloads.insert(name) } else { selectedWorkloads.remove(name) }
+                markReviewStale()
             }
         )
     }
@@ -201,7 +249,10 @@ struct CreateAppSheet: View {
     private func dockerfileBinding(_ workload: NornLaunchScenario.Discovery.Workload) -> Binding<String> {
         Binding(
             get: { dockerfileMappings[workload.name] ?? workload.dockerfile ?? "" },
-            set: { dockerfileMappings[workload.name] = $0 }
+            set: {
+                dockerfileMappings[workload.name] = $0
+                markReviewStale()
+            }
         )
     }
 
@@ -262,6 +313,8 @@ struct CreateAppSheet: View {
 
     private func apply(_ result: NornLaunchReview) {
         review = result
+        reviewReceipt = nil
+        isReviewStale = false
         name = result.scenario.plan.intent.name
         repository = result.scenario.plan.intent.source
         ref = result.scenario.plan.intent.revision ?? ref
@@ -270,6 +323,58 @@ struct CreateAppSheet: View {
         if selectedWorkloads.isEmpty { selectedWorkloads = Set(result.scenario.discovery.workloads.map(\.name)) }
         for workload in result.scenario.discovery.workloads {
             if let dockerfile = workload.dockerfile { dockerfileMappings[workload.name] = dockerfile }
+        }
+    }
+
+    private func markReviewStale() {
+        isReviewStale = true
+        reviewReceipt = nil
+    }
+
+    private func canRequestApproval(_ review: NornLaunchReview) -> Bool {
+        review.isLocal && review.isReady && !isReviewStale && !isWorking && reviewReceipt == nil
+    }
+
+    private func canSubmitDryRun(_ review: NornLaunchReview) -> Bool {
+        review.isLocal && review.isReady && !isReviewStale && !isWorking && reviewReceipt?.status == .approved
+    }
+
+    private func refreshReviewStatus() {
+        guard let review, let context = issueMutationContext() else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            if let receipt = await onReviewStatus(review.id, context), receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
+                reviewReceipt = receipt
+            } else {
+                errorMessage = "The approval status conflicted with this review. Refresh the review before continuing."
+            }
+            isWorking = false
+        }
+    }
+
+    private func performReviewAction(_ action: NornLaunchReviewAction) {
+        guard let review, let context = issueMutationContext() else { return }
+        isWorking = true
+        errorMessage = nil
+        let idempotencyKey = "launch-\(action.rawValue)-\(review.id)"
+        Task {
+            if let receipt = await onReviewAction(review.id, review.digest, action, idempotencyKey, context),
+               receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
+                reviewReceipt = receipt
+            } else {
+                errorMessage = "The review action conflicted with the current digest or could not be completed. Refresh the review before retrying."
+            }
+            isWorking = false
+        }
+    }
+
+    private func receiptMessage(_ receipt: NornLaunchReviewReceipt) -> String {
+        switch receipt.status {
+        case .pending: "Awaiting a decision from an independent administrator in the web review."
+        case .approved: "Approved for one local dry-run submission. No deployment is authorized."
+        case .rejected: "The administrator rejected this digest. Refresh the review after addressing the decision."
+        case .rehearsed: "The local rehearsal was recorded. No deployment was performed."
         }
     }
 
