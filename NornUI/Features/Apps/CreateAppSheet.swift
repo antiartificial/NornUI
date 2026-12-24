@@ -160,7 +160,7 @@ struct CreateAppSheet: View {
                 Label("Worker", systemImage: "gearshape.2").tag(NornAppTemplateKind.worker)
             }
             .pickerStyle(.segmented)
-            if kind == .endpoint { TextField("Container port", value: $port, format: .number) }
+            if kind == .endpoint { TextField("Container port", value: $port, format: .number.grouping(.never)) }
             LabeledContent("Deployment") { Label("Off", systemImage: "lock.shield").foregroundStyle(.secondary) }
         }
     }
@@ -211,7 +211,7 @@ struct CreateAppSheet: View {
                         HStack {
                             Text(workload.name)
                             Text(workload.kind).foregroundStyle(.secondary)
-                            if let port = workload.port { Text(":\(port)").foregroundStyle(.secondary) }
+                            if let port = workload.port { Text(verbatim: ":\(port)").foregroundStyle(.secondary) }
                         }
                     }
                     if !review.candidates.isEmpty {
