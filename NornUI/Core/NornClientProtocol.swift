@@ -30,6 +30,11 @@ nonisolated protocol NornClientProtocol: Sendable {
 	func deployments() async throws -> [NornDeployment]
 	func deploymentSteps(deploymentID: String) async throws -> [NornDeploymentStep]
 	func createApp(_ request: NornCreateAppRequest) async throws -> NornAppMutationReceipt
+	func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview
+	func launchReview(id: String) async throws -> NornLaunchReview
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewReceipt
+	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal
+	func performLaunchReviewAction(id: String, request: NornLaunchReviewActionRequest, idempotencyKey: String) async throws -> NornLaunchReviewReceipt
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt
 	func releaseQualifications(app: String) async throws -> [NornReleaseQualification]
 	func preflightRelease(app: String, request: NornReleaseActionRequest, idempotencyKey: String) async throws -> NornOperation
@@ -75,6 +80,11 @@ extension NornClientProtocol {
 	func deployments() async throws -> [NornDeployment] { [] }
 	func deploymentSteps(deploymentID: String) async throws -> [NornDeploymentStep] { [] }
 	func createApp(_ request: NornCreateAppRequest) async throws -> NornAppMutationReceipt { throw NornClientError.invalidResponse }
+	func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview { throw NornClientError.invalidResponse }
+	func launchReview(id: String) async throws -> NornLaunchReview { throw NornClientError.invalidResponse }
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewReceipt { throw NornClientError.invalidResponse }
+	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal { throw NornClientError.invalidResponse }
+	func performLaunchReviewAction(id: String, request: NornLaunchReviewActionRequest, idempotencyKey: String) async throws -> NornLaunchReviewReceipt { throw NornClientError.invalidResponse }
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt { throw NornClientError.invalidResponse }
 	func releaseQualifications(app: String) async throws -> [NornReleaseQualification] { [] }
 	func preflightRelease(app: String, request: NornReleaseActionRequest, idempotencyKey: String) async throws -> NornOperation { throw NornClientError.invalidResponse }

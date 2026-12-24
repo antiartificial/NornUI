@@ -294,6 +294,54 @@ actor NornClient: NornClientProtocol {
 		try await perform(path: "api/v1/apps", method: "POST", body: Self.encoder.encode(request))
 	}
 
+	func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview {
+		let response: NornLaunchReview = try await perform(
+			path: "api/v1/launch/reviews",
+			method: "POST",
+			body: Self.encoder.encode(request)
+		)
+		return try Self.validatedLaunchReview(response)
+	}
+
+	func launchReview(id: String) async throws -> NornLaunchReview {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchReview = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)")
+		return try Self.validatedLaunchReview(response)
+	}
+
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewReceipt {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchReviewReceipt = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/status")
+		return try Self.validatedLaunchReceipt(response, reviewID: value)
+	}
+
+	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchRehearsal = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/rehearsals")
+		return try Self.validatedLaunchRehearsal(response, reviewID: value)
+	}
+
+	func performLaunchReviewAction(
+		id: String,
+		request: NornLaunchReviewActionRequest,
+		idempotencyKey: String
+	) async throws -> NornLaunchReviewReceipt {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		guard !key.isEmpty, key.count <= 200 else { throw NornClientError.invalidIdempotencyKey }
+		let response: NornLaunchReviewReceipt = try await perform(
+			path: "api/v1/launch/reviews/\(value.pathComponentEncoded)/actions",
+			method: "POST",
+			body: Self.encoder.encode(request),
+			idempotencyKey: key
+		)
+		return try Self.validatedLaunchReceipt(response, reviewID: value, digest: request.digest)
+	}
+
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt {
 		struct Body: Encodable { let enabled: Bool }
 		return try await perform(path: "api/v1/apps/\(app.pathComponentEncoded)/deployment", method: "PUT", body: Self.encoder.encode(Body(enabled: enabled)))
@@ -657,6 +705,58 @@ actor NornClient: NornClientProtocol {
         decoder.dateDecodingStrategy = .nornISO8601
         return decoder
     }()
+
+	private nonisolated static func validatedLaunchReview(_ review: NornLaunchReview) throws -> NornLaunchReview {
+		guard !review.id.isEmpty,
+			  !review.digest.isEmpty,
+			  review.scenario.version == "norn.launch/v1",
+			  let revision = review.scenario.plan.intent.revision,
+			  !revision.isEmpty else {
+			throw NornClientError.invalidResponse
+		}
+		return review
+	}
+
+	private nonisolated static func validLaunchTime(_ value: String) -> Bool {
+        let parser = ISO8601DateFormatter()
+        if parser.date(from: value) != nil { return true }
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return parser.date(from: value) != nil
+    }
+
+    private nonisolated static func validatedLaunchReceipt(
+		_ receipt: NornLaunchReviewReceipt,
+		reviewID: String,
+		digest: String? = nil
+	) throws -> NornLaunchReviewReceipt {
+		guard receipt.reviewId == reviewID,
+			  digest.map({ receipt.digest == $0 }) ?? !receipt.digest.isEmpty,
+			  !receipt.requester.isEmpty,
+			  validLaunchTime(receipt.updatedAt) else {
+			throw NornClientError.invalidResponse
+		}
+		return receipt
+	}
+
+	private nonisolated static func validatedLaunchRehearsal(
+		_ rehearsal: NornLaunchRehearsal,
+		reviewID: String
+	) throws -> NornLaunchRehearsal {
+		guard rehearsal.reviewId == reviewID,
+			  !rehearsal.operationId.isEmpty,
+			  !rehearsal.revision.isEmpty,
+			  (!rehearsal.activeRevision.isEmpty || rehearsal.status == .blocked || rehearsal.status == .interrupted),
+			  !rehearsal.verification.status.isEmpty,
+			  validLaunchTime(rehearsal.updatedAt),
+			  rehearsal.observations.allSatisfy({ observation in
+				  !observation.name.isEmpty
+					  && !observation.revision.isEmpty
+					  && validLaunchTime(observation.observedAt)
+			  }) else {
+			throw NornClientError.invalidResponse
+		}
+		return rehearsal
+	}
 
     private nonisolated static func httpError(response: HTTPURLResponse, body: Data) -> NornClientError {
         let message = (try? decoder.decode(ErrorPayload.self, from: body))?.error

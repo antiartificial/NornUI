@@ -2,74 +2,474 @@ import Foundation
 import SwiftUI
 
 struct CreateAppSheet: View {
-	@Environment(\.dismiss) private var dismiss
-	let profileID: UUID?
-	let canCreate: Bool
-	@State private var name = ""
-	@State private var kind: NornAppTemplateKind = .endpoint
-	@State private var port = 8080
-	@State private var isCreating = false
-	@State private var errorMessage: String?
-	@State private var mutationGate = NornProfileBoundMutationGate<NornCreateAppRequest>()
-	let issueMutationContext: () -> NornMutationContext?
-	let onCreate: (NornCreateAppRequest, NornMutationContext) async -> Bool
+    private enum CreationSource: String, CaseIterable, Identifiable {
+        case blank = "Blank draft"
+        case repository = "From repository"
 
-	private var normalizedName: String { name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" } }
-	private var isValid: Bool { normalizedName.range(of: "^[a-z0-9][a-z0-9-]*$", options: .regularExpression) != nil && (kind == .worker || (1...65535).contains(port)) }
+        var id: Self { self }
+    }
 
-	var body: some View {
-		VStack(alignment: .leading, spacing: 16) {
-			VStack(alignment: .leading, spacing: 5) {
-				Text("Create App").font(.title2.weight(.semibold))
-				Text("Norn creates a safe InfraSpec draft with deployment disabled.").foregroundStyle(.secondary)
-			}
-			Form {
-				TextField("Name", text: $name, prompt: Text("orders-api"))
-					.onChange(of: name) { _, value in if value != normalizedName { name = normalizedName } }
-				Picker("Template", selection: $kind) {
-					Label("Endpoint", systemImage: "network").tag(NornAppTemplateKind.endpoint)
-					Label("Worker", systemImage: "gearshape.2").tag(NornAppTemplateKind.worker)
-				}
-				.pickerStyle(.segmented)
-				if kind == .endpoint { TextField("Container port", value: $port, format: .number) }
-				LabeledContent("Deployment") { Label("Off", systemImage: "lock.shield").foregroundStyle(.secondary) }
-			}
-			if let errorMessage { Text(errorMessage).foregroundStyle(.red).accessibilityLabel("Error: \(errorMessage)") }
-			HStack {
-				Spacer()
-				Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-				Button("Create Draft") { create() }
-					.keyboardShortcut(.defaultAction)
-					.disabled(!isValid || isCreating || !canCreate)
-					.help(canCreate ? "Create a disabled app draft" : "Requires authenticated api:write and the app-creation capability")
-			}
-		}
-		.padding(20)
-		.frame(width: 480)
-		.interactiveDismissDisabled(isCreating)
-		.onChange(of: profileID) { _, _ in
-			mutationGate.invalidate()
-			if !isCreating { dismiss() }
-		}
-		.onChange(of: canCreate) { _, _ in
-			mutationGate.invalidate()
-			if !isCreating { dismiss() }
-		}
-	}
+    @Environment(\.dismiss) private var dismiss
+    let profileID: UUID?
+    let canCreate: Bool
+    let environment: String
+    @State private var source: CreationSource = .blank
+    @State private var name = ""
+    @State private var kind: NornAppTemplateKind = .endpoint
+    @State private var port = 8080
+    @State private var repository = ""
+    @State private var ref = "main"
+    @State private var resumeID = ""
+    @State private var selectedWorkloads = Set<String>()
+    @State private var dockerfileMappings: [String: String] = [:]
+    @State private var review: NornLaunchReview?
+    @State private var reviewReceipt: NornLaunchReviewReceipt?
+    @State private var rehearsal: NornLaunchRehearsal?
+    @State private var isReviewStale = false
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+    @State private var mutationGate = NornProfileBoundMutationGate<NornCreateAppRequest>()
+    let issueMutationContext: () -> NornMutationContext?
+    let onCreate: (NornCreateAppRequest, NornMutationContext) async -> Bool
+    let onReview: (NornLaunchReviewRequest, NornMutationContext) async -> NornLaunchReview?
+    let onResumeReview: (String, NornMutationContext) async -> NornLaunchReview?
+    let onReviewStatus: (String, NornMutationContext) async -> NornLaunchReviewReceipt?
+    let onReviewRehearsal: (String, NornMutationContext) async -> NornLaunchRehearsal?
+    let onReviewAction: (String, String, NornLaunchReviewAction, String, NornMutationContext) async -> NornLaunchReviewReceipt?
 
-	private func create() {
-		let requested = NornCreateAppRequest(name: normalizedName, kind: kind, port: kind == .endpoint ? port : nil)
-		mutationGate.present(requested, profileID: profileID, isAuthorized: canCreate)
-		guard let context = issueMutationContext() else { return }
-		isCreating = true
-		errorMessage = nil
-		Task {
-			guard let request = mutationGate.confirmedIntent(profileID: profileID, isAuthorized: canCreate, isStillCurrent: { $0 == requested }) else {
-				isCreating = false
-				return
-			}
-			if await onCreate(request, context) { dismiss() } else { errorMessage = "The app could not be created. Review the server message and try again." }
-			isCreating = false
-		}
-	}
+    private var normalizedName: String {
+        name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
+    }
+
+    private var isBlankValid: Bool {
+        normalizedName.range(of: "^[a-z0-9][a-z0-9-]*$", options: .regularExpression) != nil
+            && (kind == .worker || (1 ... 65535).contains(port))
+    }
+
+    private var trimmedRepository: String { repository.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedRef: String { ref.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isRepositoryValid: Bool { !normalizedName.isEmpty && !trimmedRepository.isEmpty && !trimmedRef.isEmpty && (review == nil || !selectedWorkloads.isEmpty) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Create App").font(.title2.weight(.semibold))
+                Text(source == .blank
+                     ? "Norn creates a safe InfraSpec draft with deployment disabled."
+                     : "Analyze a repository and review the proposed launch scenario before creating anything.")
+                    .foregroundStyle(.secondary)
+            }
+
+            Picker("Creation source", selection: $source) {
+                ForEach(CreationSource.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+
+            if source == .blank { blankForm } else { repositoryForm }
+
+            if let errorMessage {
+                Text(errorMessage).foregroundStyle(.red).accessibilityLabel("Error: \(errorMessage)")
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                if source == .blank {
+                    Button("Create Draft") { createBlankDraft() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!isBlankValid || isWorking || !canCreate)
+                        .help(canCreate ? "Create a disabled app draft" : "Requires authenticated api:write and the app-creation capability")
+                } else {
+                    Button(review == nil ? "Review Repository" : "Refresh Review") { createReview() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!isRepositoryValid || isWorking || !canCreate)
+                        .help(canCreate ? "Ask this Norn server to analyze the repository" : "Requires authenticated api:write and the app-creation capability")
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 600)
+        .interactiveDismissDisabled(isWorking)
+        .onChange(of: profileID) { _, _ in invalidateAndDismiss() }
+        .onChange(of: canCreate) { _, _ in invalidateAndDismiss() }
+        .onChange(of: source) { _, _ in errorMessage = nil }
+    }
+
+    private var blankForm: some View {
+        Form {
+            appNameField
+            Picker("Template", selection: $kind) {
+                Label("Endpoint", systemImage: "network").tag(NornAppTemplateKind.endpoint)
+                Label("Worker", systemImage: "gearshape.2").tag(NornAppTemplateKind.worker)
+            }
+            .pickerStyle(.segmented)
+            if kind == .endpoint { TextField("Container port", value: $port, format: .number) }
+            LabeledContent("Deployment") { Label("Off", systemImage: "lock.shield").foregroundStyle(.secondary) }
+        }
+    }
+
+    private var repositoryForm: some View {
+        Form {
+            appNameField.disabled(review != nil)
+            TextField("Repository", text: $repository, prompt: Text("https://github.com/owner/repository.git"))
+                .textContentType(.URL).disabled(review != nil)
+            TextField("Branch or full SHA", text: $ref, prompt: Text("main")).disabled(review != nil)
+
+            if let review {
+                Button("Change source") {
+                    self.review = nil
+                    reviewReceipt = nil
+                    rehearsal = nil
+                    isReviewStale = false
+                    ref = "main"
+                    dockerfileMappings = [:]
+                    selectedWorkloads = []
+                }.disabled(isWorking)
+                reviewDetails(review)
+            } else {
+                LabeledContent("Resume review") {
+                    HStack {
+                        TextField("Review ID", text: $resumeID).textFieldStyle(.roundedBorder)
+                        Button("Resume") { resumeReview() }
+                            .disabled(resumeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWorking || !canCreate)
+                    }
+                }
+            }
+        }
+    }
+
+    private var appNameField: some View {
+        TextField("Name", text: $name, prompt: Text("orders-api"))
+            .onChange(of: name) { _, value in if value != normalizedName { name = normalizedName } }
+    }
+
+    @ViewBuilder
+    private func reviewDetails(_ review: NornLaunchReview) -> some View {
+        Section("Review") {
+            LabeledContent("Review ID", value: review.id).textSelection(.enabled)
+            LabeledContent("Environment", value: review.scenario.plan.intent.environment)
+            DisclosureGroup("Disabled plan") {
+                Text(review.scenario.plan.specYaml).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            }
+            LabeledContent("Resolved revision", value: review.scenario.plan.intent.revision ?? "Not resolved")
+            LabeledContent("Readiness", value: review.scenario.readiness.status)
+            LabeledContent("Verification", value: review.scenario.verification.status)
+        }
+
+        Section("Workloads") {
+            if review.scenario.discovery.workloads.isEmpty {
+                Text("No workloads were discovered.").foregroundStyle(.secondary)
+            }
+            ForEach(review.scenario.discovery.workloads) { workload in
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(isOn: workloadSelectionBinding(workload.name)) {
+                        HStack {
+                            Text(workload.name)
+                            Text(workload.kind).foregroundStyle(.secondary)
+                            if let port = workload.port { Text(":\(port)").foregroundStyle(.secondary) }
+                        }
+                    }
+                    if !review.candidates.isEmpty {
+                        Menu("Choose Dockerfile") {
+                            ForEach(review.candidates, id: \.self) { path in
+                                Button(path) {
+                                    dockerfileMappings[workload.name] = path
+                                    markReviewStale()
+                                }
+                            }
+                        }.disabled(!selectedWorkloads.contains(workload.name))
+                    }
+                    TextField("Dockerfile path", text: dockerfileBinding(workload))
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(!selectedWorkloads.contains(workload.name))
+                }
+            }
+        }
+
+        let findings = review.scenario.readiness.findings + review.scenario.verification.findings
+        Section(review.blockingFindings.isEmpty ? "Review findings" : "Review blockers") {
+            if findings.isEmpty {
+                Label("No findings reported", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+            ForEach(findings) { finding in
+                VStack(alignment: .leading, spacing: 3) {
+                    Label(finding.message, systemImage: finding.blocksReview ? "exclamationmark.octagon.fill" : "info.circle")
+                        .foregroundStyle(finding.blocksReview ? .red : .primary)
+                    Text(finding.action).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        Section("Local dry run") {
+            Label("This flow rehearses the reviewed plan locally. It never deploys or queues a runner.", systemImage: "lock.shield")
+                .foregroundStyle(.secondary)
+
+            if !review.isLocal {
+                Label("Dry-run submission is limited to reviews whose environment is local.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if !review.isReady {
+                Label("Resolve the blockers and refresh readiness. Verification follows the local dry run.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if isReviewStale {
+                Label("Workload selections changed. Refresh the review before requesting approval.", systemImage: "arrow.clockwise.circle")
+                    .foregroundStyle(.orange)
+            }
+
+            if let receipt = reviewReceipt {
+                LabeledContent("Approval status", value: receipt.status.rawValue.capitalized)
+                LabeledContent("Updated", value: receipt.updatedAt)
+                if let decider = receipt.decider { LabeledContent("Decider", value: decider) }
+                if let operationID = receipt.operationId {
+                    LabeledContent("Dry-run operation", value: operationID).textSelection(.enabled)
+                }
+                Text(receiptMessage(receipt)).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("No approval status has been loaded for this review.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("Request Approval") { performReviewAction(.request) }
+                    .disabled(!canRequestApproval(review))
+                Button("Refresh Status") { refreshReviewStatus() }
+                    .disabled(isWorking || isReviewStale)
+                Button("Submit Local Dry Run") { performReviewAction(.submit) }
+                    .disabled(!canSubmitDryRun(review))
+            }
+
+            if reviewReceipt?.status == .rehearsed {
+                rehearsalDetails(review)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rehearsalDetails(_ review: NornLaunchReview) -> some View {
+        Label("Local simulation only. This result does not describe a real rollout or deployment.", systemImage: "desktopcomputer")
+            .foregroundStyle(.secondary)
+
+        Button("Refresh Rehearsal Result") { refreshRehearsal(review) }
+            .disabled(isWorking || isReviewStale)
+
+        if let rehearsal {
+            LabeledContent("Rehearsal status", value: rehearsal.status.rawValue.capitalized.replacingOccurrences(of: "-", with: " "))
+            LabeledContent("Mode", value: rehearsal.mode.rawValue)
+            LabeledContent("Revision", value: rehearsal.revision).textSelection(.enabled)
+            LabeledContent("Active revision", value: rehearsal.activeRevision.isEmpty ? "No verified revision" : rehearsal.activeRevision).textSelection(.enabled)
+            LabeledContent("Verification", value: rehearsal.verification.status)
+            LabeledContent("Updated", value: rehearsal.updatedAt)
+
+            if !rehearsal.observations.isEmpty {
+                DisclosureGroup("Observation timeline") {
+                    ForEach(rehearsal.observations) { observation in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(observation.name)
+                            Text("\(observation.observedAt) · \(observation.signal.rawValue) · \(observation.result.rawValue)")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(observation.revision).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+
+            if !rehearsal.events.isEmpty {
+                DisclosureGroup("Events") {
+                    ForEach(Array(rehearsal.events.enumerated()), id: \.offset) { _, event in
+                        Text(event).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
+
+            if !rehearsal.verification.findings.isEmpty {
+                DisclosureGroup("Verification findings") {
+                    ForEach(rehearsal.verification.findings) { finding in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(finding.message)
+                            Text(finding.action).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } else {
+            Text("No local simulation result has been loaded. Refresh to retrieve the latest rehearsal.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func workloadSelectionBinding(_ name: String) -> Binding<Bool> {
+        Binding(
+            get: { selectedWorkloads.contains(name) },
+            set: { selected in
+                if selected { selectedWorkloads.insert(name) } else { selectedWorkloads.remove(name) }
+                markReviewStale()
+            }
+        )
+    }
+
+    private func dockerfileBinding(_ workload: NornLaunchScenario.Discovery.Workload) -> Binding<String> {
+        Binding(
+            get: { dockerfileMappings[workload.name] ?? workload.dockerfile ?? "" },
+            set: {
+                dockerfileMappings[workload.name] = $0
+                markReviewStale()
+            }
+        )
+    }
+
+    private func createBlankDraft() {
+        let requested = NornCreateAppRequest(name: normalizedName, kind: kind, port: kind == .endpoint ? port : nil)
+        mutationGate.present(requested, profileID: profileID, isAuthorized: canCreate)
+        guard let context = issueMutationContext() else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            guard let request = mutationGate.confirmedIntent(profileID: profileID, isAuthorized: canCreate, isStillCurrent: { $0 == requested }) else {
+                isWorking = false
+                return
+            }
+            if await onCreate(request, context) { dismiss() }
+            else { errorMessage = "The app could not be created. Review the server message and try again." }
+            isWorking = false
+        }
+    }
+
+    private func createReview() {
+        guard let context = issueMutationContext() else { return }
+        let mappings = dockerfileMappings.reduce(into: [String: String]()) { result, entry in
+            let path = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if selectedWorkloads.contains(entry.key), !path.isEmpty { result[entry.key] = path }
+        }
+        let request = NornLaunchReviewRequest(
+            intent: .init(
+                name: normalizedName,
+                source: trimmedRepository,
+                environment: review?.scenario.plan.intent.environment ?? environment,
+                revision: review?.scenario.plan.intent.revision,
+                workloads: review?.scenario.discovery.workloads.filter { selectedWorkloads.contains($0.name) } ?? []
+            ),
+            ref: trimmedRef,
+            mappings: mappings
+        )
+        isWorking = true
+        errorMessage = nil
+        Task {
+            if let result = await onReview(request, context) { apply(result) }
+            else { errorMessage = "The repository review could not be loaded. Review the server message and try again." }
+            isWorking = false
+        }
+    }
+
+    private func resumeReview() {
+        guard let context = issueMutationContext() else { return }
+        let id = resumeID.trimmingCharacters(in: .whitespacesAndNewlines)
+        isWorking = true
+        errorMessage = nil
+        Task {
+            if let result = await onResumeReview(id, context) { apply(result) }
+            else { errorMessage = "The saved review could not be loaded. Review the server message and try again." }
+            isWorking = false
+        }
+    }
+
+    private func apply(_ result: NornLaunchReview) {
+        review = result
+        reviewReceipt = nil
+        rehearsal = nil
+        isReviewStale = false
+        name = result.scenario.plan.intent.name
+        repository = result.scenario.plan.intent.source
+        ref = result.scenario.plan.intent.revision ?? ref
+        dockerfileMappings = [:]
+        selectedWorkloads = Set(result.scenario.plan.intent.workloads.map(\.name))
+        if selectedWorkloads.isEmpty { selectedWorkloads = Set(result.scenario.discovery.workloads.map(\.name)) }
+        for workload in result.scenario.discovery.workloads {
+            if let dockerfile = workload.dockerfile { dockerfileMappings[workload.name] = dockerfile }
+        }
+    }
+
+    private func markReviewStale() {
+        isReviewStale = true
+        reviewReceipt = nil
+        rehearsal = nil
+    }
+
+    private func canRequestApproval(_ review: NornLaunchReview) -> Bool {
+        review.isLocal && review.isReady && !isReviewStale && !isWorking && reviewReceipt == nil
+    }
+
+    private func canSubmitDryRun(_ review: NornLaunchReview) -> Bool {
+        review.isLocal && review.isReady && !isReviewStale && !isWorking && reviewReceipt?.status == .approved
+    }
+
+    private func refreshReviewStatus() {
+        guard let review, let context = issueMutationContext() else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            if let receipt = await onReviewStatus(review.id, context), receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
+                reviewReceipt = receipt
+                if receipt.status != .rehearsed { rehearsal = nil }
+            } else {
+                errorMessage = "The approval status conflicted with this review. Refresh the review before continuing."
+            }
+            isWorking = false
+        }
+    }
+
+    private func refreshRehearsal(_ review: NornLaunchReview) {
+        guard let receipt = reviewReceipt,
+              receipt.status == .rehearsed,
+              let operationID = receipt.operationId,
+              let revision = review.scenario.plan.intent.revision,
+              let context = issueMutationContext() else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            if let result = await onReviewRehearsal(review.id, context),
+               result.reviewId == review.id,
+               result.operationId == operationID,
+               result.revision == revision,
+               self.review?.id == review.id,
+               self.review?.scenario.plan.intent.revision == revision,
+               reviewReceipt?.status == .rehearsed,
+               reviewReceipt?.operationId == operationID,
+               !isReviewStale {
+                rehearsal = result
+            } else {
+                errorMessage = "The local simulation result no longer matches this rehearsed review. Refresh the review status and try again."
+            }
+            isWorking = false
+        }
+    }
+
+    private func performReviewAction(_ action: NornLaunchReviewAction) {
+        guard let review, let context = issueMutationContext() else { return }
+        isWorking = true
+        errorMessage = nil
+        let idempotencyKey = "launch-\(action.rawValue)-\(review.id)"
+        Task {
+            if let receipt = await onReviewAction(review.id, review.digest, action, idempotencyKey, context),
+               receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
+                reviewReceipt = receipt
+                rehearsal = nil
+            } else {
+                errorMessage = "The review action conflicted with the current digest or could not be completed. Refresh the review before retrying."
+            }
+            isWorking = false
+        }
+    }
+
+    private func receiptMessage(_ receipt: NornLaunchReviewReceipt) -> String {
+        switch receipt.status {
+        case .pending: "Awaiting a decision from an independent administrator in the web review."
+        case .approved: "Approved for one local dry-run submission. No deployment is authorized."
+        case .rejected: "The administrator rejected this digest. Refresh the review after addressing the decision."
+        case .rehearsed: "The local rehearsal was recorded. No deployment was performed."
+        }
+    }
+
+    private func invalidateAndDismiss() {
+        mutationGate.invalidate()
+        if !isWorking { dismiss() }
+    }
 }

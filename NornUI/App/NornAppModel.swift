@@ -628,6 +628,93 @@ final class NornAppModel {
 		}
 	}
 
+	func createLaunchReview(_ request: NornLaunchReviewRequest, context: NornMutationContext) async -> NornLaunchReview? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let review = try await client.createLaunchReview(request)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return review
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func launchReview(id: String, context: NornMutationContext) async -> NornLaunchReview? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let review = try await client.launchReview(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return review
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func launchReviewStatus(id: String, context: NornMutationContext) async -> NornLaunchReviewReceipt? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let receipt = try await client.launchReviewStatus(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return receipt
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func launchReviewRehearsal(id: String, context: NornMutationContext) async -> NornLaunchRehearsal? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let rehearsal = try await client.launchReviewRehearsal(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return rehearsal
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func performLaunchReviewAction(
+		id: String,
+		digest: String,
+		action: NornLaunchReviewAction,
+		idempotencyKey: String,
+		context: NornMutationContext
+	) async -> NornLaunchReviewReceipt? {
+		guard action == .request || action == .submit,
+			  let client,
+			  isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let receipt = try await client.performLaunchReviewAction(
+				id: id,
+				request: .init(action: action, digest: digest),
+				idempotencyKey: idempotencyKey
+			)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return receipt
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
 	func setAppDeployment(app: String, enabled: Bool, context: NornMutationContext) async {
 		guard let client, isValidMutationContext(context, permits: canManageApps) else { return }
 		let generation = context.connectionGeneration; let profileID = context.profileID
