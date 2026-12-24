@@ -294,6 +294,22 @@ actor NornClient: NornClientProtocol {
 		try await perform(path: "api/v1/apps", method: "POST", body: Self.encoder.encode(request))
 	}
 
+	func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview {
+		let response: NornLaunchReview = try await perform(
+			path: "api/v1/launch/reviews",
+			method: "POST",
+			body: Self.encoder.encode(request)
+		)
+		return try Self.validatedLaunchReview(response)
+	}
+
+	func launchReview(id: String) async throws -> NornLaunchReview {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchReview = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)")
+		return try Self.validatedLaunchReview(response)
+	}
+
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt {
 		struct Body: Encodable { let enabled: Bool }
 		return try await perform(path: "api/v1/apps/\(app.pathComponentEncoded)/deployment", method: "PUT", body: Self.encoder.encode(Body(enabled: enabled)))
@@ -657,6 +673,17 @@ actor NornClient: NornClientProtocol {
         decoder.dateDecodingStrategy = .nornISO8601
         return decoder
     }()
+
+	private nonisolated static func validatedLaunchReview(_ review: NornLaunchReview) throws -> NornLaunchReview {
+		guard !review.id.isEmpty,
+			  !review.digest.isEmpty,
+			  review.scenario.version == "norn.launch/v1",
+			  let revision = review.scenario.plan.intent.revision,
+			  !revision.isEmpty else {
+			throw NornClientError.invalidResponse
+		}
+		return review
+	}
 
     private nonisolated static func httpError(response: HTTPURLResponse, body: Data) -> NornClientError {
         let message = (try? decoder.decode(ErrorPayload.self, from: body))?.error

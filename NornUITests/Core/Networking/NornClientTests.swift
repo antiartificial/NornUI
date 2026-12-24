@@ -670,6 +670,65 @@ final class NornClientTests: XCTestCase {
         XCTAssertEqual(payload["port"] as? Int, 8080)
     }
 
+    func testCreateLaunchReviewUsesAuthenticatedSharedContract() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: NornLaunchModelTests.reviewJSON)
+        }
+
+        let client = try await makeClient()
+        let review = try await client.createLaunchReview(.init(
+            intent: .init(name: "orders", source: "acme/orders", environment: "development", revision: nil, workloads: []),
+            ref: "main",
+            mappings: ["api": "services/api/Dockerfile"]
+        ))
+
+        XCTAssertEqual(review.id, "review-1")
+        XCTAssertEqual(review.scenario.plan.intent.revision, String(repeating: "a", count: 40))
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "POST")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: Any])
+        XCTAssertNil((payload["intent"] as? [String: Any])?["revision"])
+        XCTAssertNil(payload["secrets"])
+        XCTAssertNil(payload["checks"])
+        XCTAssertNil(payload["observations"])
+    }
+
+    func testResumeLaunchReviewUsesEncodedVersionedRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            return Self.response(request, status: 200, body: NornLaunchModelTests.reviewJSON)
+        }
+
+        let client = try await makeClient()
+        let review = try await client.launchReview(id: "review one")
+
+        XCTAssertEqual(review.digest, "sha256:abc")
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review%20one")
+    }
+
+    func testLaunchReviewRejectsUnresolvedRevision() async throws {
+        NornURLProtocol.setHandler { request in
+            let body = NornLaunchModelTests.reviewJSON.replacingOccurrences(
+                of: "\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+                with: "\"revision\":null"
+            )
+            return Self.response(request, status: 200, body: body)
+        }
+
+        let client = try await makeClient()
+        do {
+            _ = try await client.launchReview(id: "review-1")
+            XCTFail("Expected unresolved launch review to be rejected")
+        } catch let error as NornClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+    }
+
 	func testCompatibilityRuntimeObservabilityUsesLogsAndRestartRoutes() async throws {
 		let recorder = RequestRecorder()
 		NornURLProtocol.setHandler { request in

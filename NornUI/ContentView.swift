@@ -67,8 +67,15 @@ struct ContentView: View {
 			CreateAppSheet(
 				profileID: appModel.selectedProfileID,
 				canCreate: appModel.canManageApps,
+				environment: appModel.environmentID,
 				issueMutationContext: { appModel.issueMutationContext() }
-			) { request, context in await appModel.createApp(request, context: context) != nil }
+			) { request, context in
+				await appModel.createApp(request, context: context) != nil
+			} onReview: { request, context in
+				await appModel.createLaunchReview(request, context: context)
+			} onResumeReview: { id, context in
+				await appModel.launchReview(id: id, context: context)
+			}
 		}
         .task { await appModel.start() }
         .onChange(of: appModel.navigation, initial: true) { _, _ in updateDeploymentActivityVisibility() }

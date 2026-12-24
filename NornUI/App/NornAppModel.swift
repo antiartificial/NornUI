@@ -628,6 +628,36 @@ final class NornAppModel {
 		}
 	}
 
+	func createLaunchReview(_ request: NornLaunchReviewRequest, context: NornMutationContext) async -> NornLaunchReview? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let review = try await client.createLaunchReview(request)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return review
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func launchReview(id: String, context: NornMutationContext) async -> NornLaunchReview? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let review = try await client.launchReview(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return review
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
 	func setAppDeployment(app: String, enabled: Bool, context: NornMutationContext) async {
 		guard let client, isValidMutationContext(context, permits: canManageApps) else { return }
 		let generation = context.connectionGeneration; let profileID = context.profileID
