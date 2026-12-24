@@ -24,6 +24,7 @@ struct CreateAppSheet: View {
     @State private var dockerfileMappings: [String: String] = [:]
     @State private var review: NornLaunchReview?
     @State private var reviewReceipt: NornLaunchReviewReceipt?
+    @State private var rehearsal: NornLaunchRehearsal?
     @State private var isReviewStale = false
     @State private var isWorking = false
     @State private var errorMessage: String?
@@ -33,6 +34,7 @@ struct CreateAppSheet: View {
     let onReview: (NornLaunchReviewRequest, NornMutationContext) async -> NornLaunchReview?
     let onResumeReview: (String, NornMutationContext) async -> NornLaunchReview?
     let onReviewStatus: (String, NornMutationContext) async -> NornLaunchReviewReceipt?
+    let onReviewRehearsal: (String, NornMutationContext) async -> NornLaunchRehearsal?
     let onReviewAction: (String, String, NornLaunchReviewAction, String, NornMutationContext) async -> NornLaunchReviewReceipt?
 
     private var normalizedName: String {
@@ -117,6 +119,7 @@ struct CreateAppSheet: View {
                 Button("Change source") {
                     self.review = nil
                     reviewReceipt = nil
+                    rehearsal = nil
                     isReviewStale = false
                     ref = "main"
                     dockerfileMappings = [:]
@@ -233,6 +236,63 @@ struct CreateAppSheet: View {
                 Button("Submit Local Dry Run") { performReviewAction(.submit) }
                     .disabled(!canSubmitDryRun(review))
             }
+
+            if reviewReceipt?.status == .rehearsed {
+                rehearsalDetails(review)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rehearsalDetails(_ review: NornLaunchReview) -> some View {
+        Label("Local simulation only. This result does not describe a real rollout or deployment.", systemImage: "desktopcomputer")
+            .foregroundStyle(.secondary)
+
+        Button("Refresh Rehearsal Result") { refreshRehearsal(review) }
+            .disabled(isWorking || isReviewStale)
+
+        if let rehearsal {
+            LabeledContent("Rehearsal status", value: rehearsal.status.rawValue.capitalized.replacingOccurrences(of: "-", with: " "))
+            LabeledContent("Mode", value: rehearsal.mode.rawValue)
+            LabeledContent("Revision", value: rehearsal.revision).textSelection(.enabled)
+            LabeledContent("Active revision", value: rehearsal.activeRevision.isEmpty ? "No verified revision" : rehearsal.activeRevision).textSelection(.enabled)
+            LabeledContent("Verification", value: rehearsal.verification.status)
+            LabeledContent("Updated", value: rehearsal.updatedAt)
+
+            if !rehearsal.observations.isEmpty {
+                DisclosureGroup("Observation timeline") {
+                    ForEach(rehearsal.observations) { observation in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(observation.name)
+                            Text("\(observation.observedAt) · \(observation.signal.rawValue) · \(observation.result.rawValue)")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(observation.revision).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+
+            if !rehearsal.events.isEmpty {
+                DisclosureGroup("Events") {
+                    ForEach(Array(rehearsal.events.enumerated()), id: \.offset) { _, event in
+                        Text(event).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
+
+            if !rehearsal.verification.findings.isEmpty {
+                DisclosureGroup("Verification findings") {
+                    ForEach(rehearsal.verification.findings) { finding in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(finding.message)
+                            Text(finding.action).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } else {
+            Text("No local simulation result has been loaded. Refresh to retrieve the latest rehearsal.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -314,6 +374,7 @@ struct CreateAppSheet: View {
     private func apply(_ result: NornLaunchReview) {
         review = result
         reviewReceipt = nil
+        rehearsal = nil
         isReviewStale = false
         name = result.scenario.plan.intent.name
         repository = result.scenario.plan.intent.source
@@ -329,6 +390,7 @@ struct CreateAppSheet: View {
     private func markReviewStale() {
         isReviewStale = true
         reviewReceipt = nil
+        rehearsal = nil
     }
 
     private func canRequestApproval(_ review: NornLaunchReview) -> Bool {
@@ -346,8 +408,35 @@ struct CreateAppSheet: View {
         Task {
             if let receipt = await onReviewStatus(review.id, context), receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
                 reviewReceipt = receipt
+                if receipt.status != .rehearsed { rehearsal = nil }
             } else {
                 errorMessage = "The approval status conflicted with this review. Refresh the review before continuing."
+            }
+            isWorking = false
+        }
+    }
+
+    private func refreshRehearsal(_ review: NornLaunchReview) {
+        guard let receipt = reviewReceipt,
+              receipt.status == .rehearsed,
+              let operationID = receipt.operationId,
+              let revision = review.scenario.plan.intent.revision,
+              let context = issueMutationContext() else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            if let result = await onReviewRehearsal(review.id, context),
+               result.reviewId == review.id,
+               result.operationId == operationID,
+               result.revision == revision,
+               self.review?.id == review.id,
+               self.review?.scenario.plan.intent.revision == revision,
+               reviewReceipt?.status == .rehearsed,
+               reviewReceipt?.operationId == operationID,
+               !isReviewStale {
+                rehearsal = result
+            } else {
+                errorMessage = "The local simulation result no longer matches this rehearsed review. Refresh the review status and try again."
             }
             isWorking = false
         }
@@ -362,6 +451,7 @@ struct CreateAppSheet: View {
             if let receipt = await onReviewAction(review.id, review.digest, action, idempotencyKey, context),
                receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
                 reviewReceipt = receipt
+                rehearsal = nil
             } else {
                 errorMessage = "The review action conflicted with the current digest or could not be completed. Refresh the review before retrying."
             }

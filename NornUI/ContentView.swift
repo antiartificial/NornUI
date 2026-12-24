@@ -77,6 +77,8 @@ struct ContentView: View {
 				await appModel.launchReview(id: id, context: context)
 			} onReviewStatus: { id, context in
 				await appModel.launchReviewStatus(id: id, context: context)
+			} onReviewRehearsal: { id, context in
+				await appModel.launchReviewRehearsal(id: id, context: context)
 			} onReviewAction: { id, digest, action, idempotencyKey, context in
 				await appModel.performLaunchReviewAction(
 					id: id,

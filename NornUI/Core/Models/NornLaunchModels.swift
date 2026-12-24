@@ -104,3 +104,51 @@ nonisolated struct NornLaunchReviewReceipt: Codable, Hashable, Sendable {
     var operationId: String?
     var updatedAt: String
 }
+
+nonisolated struct NornLaunchRehearsal: Codable, Hashable, Sendable {
+    nonisolated enum Mode: String, Codable, Hashable, Sendable {
+        case healthy
+        case failedCanary = "failed-canary"
+        case failedRoute = "failed-route"
+        case stale
+        case interrupted
+    }
+
+    nonisolated enum Status: String, Codable, Hashable, Sendable {
+        case verified
+        case rolledBack = "rolled-back"
+        case blocked
+        case interrupted
+    }
+
+    nonisolated struct Observation: Codable, Hashable, Sendable, Identifiable {
+        nonisolated enum Signal: String, Codable, Hashable, Sendable {
+            case route
+            case canary
+        }
+
+        nonisolated enum Result: String, Codable, Hashable, Sendable {
+            case pass
+            case fail
+        }
+
+        var name: String
+        var revision: String
+        var signal: Signal
+        var result: Result
+        var observedAt: String
+
+        var id: String { "\(name):\(revision):\(signal.rawValue):\(observedAt)" }
+    }
+
+    var reviewId: String
+    var operationId: String
+    var revision: String
+    var mode: Mode
+    var status: Status
+    var activeRevision: String
+    var observations: [Observation]
+    var verification: NornLaunchAssessment
+    var events: [String]
+    var updatedAt: String
+}

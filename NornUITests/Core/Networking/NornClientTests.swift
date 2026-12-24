@@ -744,6 +744,41 @@ final class NornClientTests: XCTestCase {
         XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
     }
 
+    func testLaunchReviewRehearsalUsesAuthenticatedReadOnlyRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: NornLaunchModelTests.rehearsalJSON)
+        }
+
+        let rehearsal = try await makeClient().launchReviewRehearsal(id: "review-1")
+
+        XCTAssertEqual(rehearsal.operationId, "operation-1")
+        XCTAssertEqual(rehearsal.status, .rolledBack)
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review-1/rehearsals")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+        XCTAssertNil(recorder.lastBody)
+        XCTAssertNil(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+
+    func testLaunchReviewRehearsalRejectsMismatchedReview() async throws {
+        NornURLProtocol.setHandler { request in
+            let body = NornLaunchModelTests.rehearsalJSON.replacingOccurrences(
+                of: "\"reviewId\":\"review-1\"",
+                with: "\"reviewId\":\"other-review\""
+            )
+            return Self.response(request, status: 200, body: body)
+        }
+
+        do {
+            _ = try await makeClient().launchReviewRehearsal(id: "review-1")
+            XCTFail("Expected a mismatched rehearsal result to be rejected")
+        } catch let error as NornClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+    }
+
     func testLaunchReviewActionSendsDigestAndIdempotencyKey() async throws {
         let recorder = RequestRecorder()
         NornURLProtocol.setHandler { request in

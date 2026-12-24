@@ -317,6 +317,13 @@ actor NornClient: NornClientProtocol {
 		return try Self.validatedLaunchReceipt(response, reviewID: value)
 	}
 
+	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchRehearsal = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/rehearsals")
+		return try Self.validatedLaunchRehearsal(response, reviewID: value)
+	}
+
 	func performLaunchReviewAction(
 		id: String,
 		request: NornLaunchReviewActionRequest,
@@ -710,7 +717,14 @@ actor NornClient: NornClientProtocol {
 		return review
 	}
 
-	private nonisolated static func validatedLaunchReceipt(
+	private nonisolated static func validLaunchTime(_ value: String) -> Bool {
+        let parser = ISO8601DateFormatter()
+        if parser.date(from: value) != nil { return true }
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return parser.date(from: value) != nil
+    }
+
+    private nonisolated static func validatedLaunchReceipt(
 		_ receipt: NornLaunchReviewReceipt,
 		reviewID: String,
 		digest: String? = nil
@@ -718,10 +732,30 @@ actor NornClient: NornClientProtocol {
 		guard receipt.reviewId == reviewID,
 			  digest.map({ receipt.digest == $0 }) ?? !receipt.digest.isEmpty,
 			  !receipt.requester.isEmpty,
-			  ISO8601DateFormatter().date(from: receipt.updatedAt) != nil else {
+			  validLaunchTime(receipt.updatedAt) else {
 			throw NornClientError.invalidResponse
 		}
 		return receipt
+	}
+
+	private nonisolated static func validatedLaunchRehearsal(
+		_ rehearsal: NornLaunchRehearsal,
+		reviewID: String
+	) throws -> NornLaunchRehearsal {
+		guard rehearsal.reviewId == reviewID,
+			  !rehearsal.operationId.isEmpty,
+			  !rehearsal.revision.isEmpty,
+			  (!rehearsal.activeRevision.isEmpty || rehearsal.status == .blocked || rehearsal.status == .interrupted),
+			  !rehearsal.verification.status.isEmpty,
+			  validLaunchTime(rehearsal.updatedAt),
+			  rehearsal.observations.allSatisfy({ observation in
+				  !observation.name.isEmpty
+					  && !observation.revision.isEmpty
+					  && validLaunchTime(observation.observedAt)
+			  }) else {
+			throw NornClientError.invalidResponse
+		}
+		return rehearsal
 	}
 
     private nonisolated static func httpError(response: HTTPURLResponse, body: Data) -> NornClientError {

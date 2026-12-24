@@ -673,6 +673,21 @@ final class NornAppModel {
 		}
 	}
 
+	func launchReviewRehearsal(id: String, context: NornMutationContext) async -> NornLaunchRehearsal? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let rehearsal = try await client.launchReviewRehearsal(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return rehearsal
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
 	func performLaunchReviewAction(
 		id: String,
 		digest: String,
