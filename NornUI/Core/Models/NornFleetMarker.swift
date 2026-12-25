@@ -171,7 +171,7 @@ nonisolated struct NornFleetMarkerApprovalObservation: Decodable, Sendable {
         operationId == selection.operationId && candidateId == selection.candidateId && targetId == selection.targetId &&
         evidence.challengeSha256 == selection.challengeSha256 && evidence.reviewRunId == selection.reviewRunId &&
         [evidence.repositoryId, evidence.environmentId, evidence.reviewerId].allSatisfy { $0 > 0 && $0 <= 9_007_199_254_740_991 } &&
-        evidence.workflowSha256 == "4ac1d6c859786f4cb2a6ff3978dea6f6ec51e763b1d59ffaf714091593423c69" &&
+        evidence.workflowSha256 == "b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7" &&
         evidence.workflowCommit.matchesMarkerPattern("^[0-9a-f]{40}$") && evidence.transcriptSha256.matchesMarkerPattern("^[0-9a-f]{64}$") &&
         evidence.sourceCommit == challenge.binding.review.sourceCommit && NornFleetMarkerRequest.validDate(evidence.observedAt) &&
         NornFleetMarkerRequest.validDate(recordedAt) && requiresFreshStateVerification && requiresFreshContainmentVerification && !authorizesApply && !releasesFence
