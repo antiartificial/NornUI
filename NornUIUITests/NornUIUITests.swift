@@ -6,6 +6,8 @@
 //
 
 import XCTest
+import AppKit
+import Darwin
 
 final class NornUIUITests: XCTestCase {
 
@@ -27,6 +29,86 @@ final class NornUIUITests: XCTestCase {
 
     override func tearDownWithError() throws {
         // Put teardown code here. This method is called after the invocation of each test method in the class.
+    }
+
+    @MainActor
+    func testTopologyRequestRecoversAfterAppInterruption() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let origin = env["NORN_TEST_UI_DRAFT_ORIGIN"], let token = env["NORN_TEST_UI_DRAFT_TOKEN"],
+              let operation = env["NORN_TEST_UI_DRAFT_OPERATION"], let profile = env["NORN_TEST_UI_DRAFT_PROFILE"],
+              let expectedAppPath = env["NORN_TEST_UI_DRAFT_APP_PATH"] else {
+            throw XCTSkip("Disposable loopback UI fixture not configured")
+        }
+        let app = fixtureApp()
+        app.launchEnvironment["NORN_UI_TOPOLOGY_LOOPBACK"] = "1"
+        app.launchEnvironment["NORN_UI_TOPOLOGY_ORIGIN"] = origin
+        app.launchEnvironment["NORN_UI_TOPOLOGY_TOKEN"] = token
+        app.launchEnvironment["NORN_UI_TOPOLOGY_OPERATION"] = operation
+        app.launchEnvironment["NORN_UI_TOPOLOGY_PROFILE"] = profile
+        app.launch(); app.activate()
+        let field = app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "Operation ID")).firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 15))
+        field.click()
+        field.typeText(operation)
+        app.buttons["Open"].click()
+        let lifecycleRecord = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Request record phase: requested")
+        ).firstMatch
+        XCTAssertTrue(lifecycleRecord.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["Request execution"].exists)
+        let pool = app.textFields["topology.request.pool"]
+        XCTAssertTrue(pool.waitForExistence(timeout: 15))
+        pool.click(); pool.typeText("app")
+        let desired = app.textFields["topology.request.desired"]
+        desired.click(); desired.typeText("3")
+        app.buttons["topology.request.record"].click()
+        let status = app.staticTexts["topology.request.status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 15))
+        XCTAssertTrue(status.label.contains("may have been recorded"), status.label)
+        let idField = app.textFields["topology.draft.id"]
+        let draftID = try XCTUnwrap(idField.value as? String)
+        XCTAssertNotNil(UUID(uuidString: draftID))
+        let pidLabel = app.staticTexts["topology.fixture.pid"]
+        XCTAssertTrue(pidLabel.waitForExistence(timeout: 5))
+        let pid = try XCTUnwrap(Int32(pidLabel.label.replacingOccurrences(of: "Fixture process: ", with: "")))
+        XCTAssertGreaterThan(pid, 1)
+        let running = try XCTUnwrap(NSRunningApplication(processIdentifier: pid))
+        let observedApp = running.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path
+        let expectedApp = URL(fileURLWithPath: expectedAppPath).resolvingSymlinksInPath().standardizedFileURL.path
+        XCTAssertEqual(observedApp, expectedApp)
+        guard observedApp == expectedApp else { return }
+        XCTAssertEqual(kill(pid, SIGKILL), 0)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
+        app.launch(); app.activate()
+        XCTAssertTrue(lifecycleRecord.waitForExistence(timeout: 15), "The rendered lifecycle reader should reopen the retained operation")
+        XCTAssertEqual(field.value as? String, operation)
+        let reopen = app.buttons["Open"]
+        XCTAssertTrue(reopen.waitForExistence(timeout: 5))
+        XCTAssertTrue(reopen.isEnabled)
+        reopen.click()
+        XCTAssertTrue(app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Last read from the authority:")
+        ).firstMatch.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["Request execution"].exists)
+        let retained = app.staticTexts["topology.request.retained"]
+        XCTAssertTrue(retained.waitForExistence(timeout: 15))
+        XCTAssertTrue(retained.label.contains(draftID), retained.label)
+        let inspect = app.buttons["topology.request.inspect"]
+        XCTAssertTrue(inspect.waitForExistence(timeout: 5)); inspect.click()
+        let reopened = app.staticTexts["topology.request.status"]
+        let recorded = NSPredicate(format: "label CONTAINS %@", "Request is recorded")
+        expectation(for: recorded, evaluatedWith: reopened)
+        waitForExpectations(timeout: 15)
+        app.buttons["Use draft ID above"].click()
+        XCTAssertEqual(app.textFields["topology.draft.id"].value as? String, draftID)
+        let retry = app.buttons["topology.request.retry"]
+        XCTAssertTrue(retry.isEnabled); retry.click()
+        let sending = NSPredicate(format: "label CONTAINS %@", "Recording request")
+        expectation(for: sending, evaluatedWith: reopened)
+        waitForExpectations(timeout: 5)
+        expectation(for: recorded, evaluatedWith: reopened)
+        waitForExpectations(timeout: 15)
+        app.terminate()
     }
 
     @MainActor

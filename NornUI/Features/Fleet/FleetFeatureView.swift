@@ -18,6 +18,87 @@ struct FleetFeatureView: View {
     let isStale: Bool
     let isRefreshing: Bool
     var isConnectionVerified: Bool = true
+    var lifecycleReadSupported: Bool = false
+    var lifecycleTopologyDirectorySupported: Bool = false
+    var onReadTopologyDirectory: (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDirectory = { _, _ in throw NornClientError.invalidResponse }
+    var lifecycleTopologyRequestSupported: Bool = false
+    var canRequestTopologyDraft: Bool = false
+    var onReadTopologyRequest: (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyRequest = { _, _ in throw NornClientError.invalidResponse }
+    var onRequestTopologyDraft: (NornFleetLifecycleRecord, String, NornFleetTopologyRequestChange, String, String, NornMutationContext) async throws -> NornFleetTopologyRequest = { _, _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var lifecycleTopologyDiagnosticSupported: Bool = false
+    var onReadTopologyDiagnostic: (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDiagnostic = { _, _ in throw NornClientError.invalidResponse }
+    var lifecycleTopologyDraftSupported: Bool = false
+    var onReadTopologyDraft: (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDraft = { _, _ in throw NornClientError.invalidResponse }
+    var lifecycleDraftRevisionSupported: Bool = false
+    var onReadDraftRevision: (NornFleetLifecycleRecord, NornFleetTopologyDraft, String) async throws -> NornFleetDraftRevision = { _, _, _ in throw NornClientError.invalidResponse }
+    var lifecycleDraftRevisionRequestSupported: Bool = false
+    var canRequestDraftRevision: Bool = false
+    var onReadDraftRevisionRequest: (NornFleetLifecycleRecord, NornFleetTopologyDraft, String) async throws -> NornFleetDraftRevisionRequest = { _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestDraftRevision: (NornFleetLifecycleRecord, NornFleetTopologyDraft, String, String, String, String, NornMutationContext) async throws -> NornFleetDraftRevisionRequest = { _, _, _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var lifecycleControllerPollSupported: Bool = false
+    var onReadLifecycleControllerPoll: () async throws -> NornFleetControllerPoll = { throw NornClientError.invalidResponse }
+    var draftRevisionPollSupported: Bool = false
+    var onReadDraftRevisionPoll: () async throws -> NornFleetDraftRevisionPoll = { throw NornClientError.invalidResponse }
+    var markerCandidateSupported: Bool = false
+    var markerCandidateCanRequest: Bool = false
+    var onRequestMarker: (String, String, String, NornMutationContext) async throws -> NornFleetMarkerRequest = { _, _, _, _ in throw NornClientError.invalidResponse }
+    var onReadMarker: (String, String) async throws -> NornFleetMarkerRequest = { _, _ in throw NornClientError.invalidResponse }
+    var onReadMarkerReview: (NornFleetMarkerRequest) async throws -> NornFleetMarkerReview = { _ in throw NornClientError.invalidResponse }
+    var markerChallengeSupported: Bool = false
+    var markerReviewSelectionSupported: Bool = false
+    var onReadMarkerChallenge: (NornFleetMarkerReview) async throws -> NornFleetMarkerChallenge = { _ in throw NornClientError.invalidResponse }
+    var onRequestMarkerChallenge: (NornFleetMarkerReview, String, NornMutationContext) async throws -> NornFleetMarkerChallenge = { _, _, _ in throw NornClientError.invalidResponse }
+    var onReadMarkerSelection: (NornFleetMarkerChallenge) async throws -> NornFleetMarkerReviewSelection = { _ in throw NornClientError.invalidResponse }
+    var onSelectMarkerReview: (NornFleetMarkerChallenge, UInt64, UInt64, String, NornMutationContext) async throws -> NornFleetMarkerReviewSelection = { _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var onReadMarkerApproval: (NornFleetMarkerChallenge, NornFleetMarkerReviewSelection) async throws -> NornFleetMarkerApprovalObservation = { _, _ in throw NornClientError.invalidResponse }
+    var lifecycleDirectorySupported: Bool = false
+    var lifecycleTargetDirectorySupported: Bool = false
+    var onListLifecycleTargets: (String) async throws -> NornFleetTargetDirectory = { _ in throw NornClientError.invalidResponse }
+    var onReadLifecycleTarget: (String) async throws -> NornFleetRegisteredTarget = { _ in throw NornClientError.invalidResponse }
+    var onListLifecycle: (String) async throws -> NornFleetLifecycleDirectory = { _ in throw NornClientError.invalidResponse }
+    var onReadLifecycle: (String) async throws -> NornFleetLifecycleRecord = { _ in throw NornClientError.invalidResponse }
+    var lifecycleRequestSupported: Bool = false
+    var lifecycleRequestActorSupported: Bool = false
+    var lifecycleTargetRegistrationSupported: Bool = false
+    var targetRegistrationActorSupported: Bool = false
+    var lifecycleStageRequestSupported: Bool = false
+    var lifecycleRefreshInputsSupported: Bool = false
+    var lifecyclePlanSelectionSupported: Bool = false
+    var lifecycleExecutionRequestSupported: Bool = false
+    var lifecycleExecutionWithdrawalSupported: Bool = false
+    var lifecycleClaimRetirementSupported: Bool = false
+    var externalRemovalExecutionRequestSupported: Bool = false
+    var externalRemovalExecutionWithdrawalSupported: Bool = false
+    var lifecyclePlanLaunchSupported: Bool = false
+    var lifecyclePlanVerificationSupported: Bool = false
+    var lifecyclePlanRetrySupported: Bool = false
+    var lifecycleInterruptionInspectionSupported: Bool = false
+    var reviewedLifecycleInterruptionInspectionSupported: Bool = false
+    var lifecycleInspectionSupported: Bool = false
+    var lifecycleApprovalChallengeSupported: Bool = false
+    var lifecycleApprovalReviewSupported: Bool = false
+    var lifecycleAuthority: String = ""
+    var onRequestLifecycle: (NornFleetLifecycleRequest, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord = { _, _, _, _ in throw NornClientError.invalidResponse }
+    var onReadLifecycleRequestActor: (String, NornMutationContext) async throws -> NornFleetLifecycleRequestActor = { _, _ in throw NornClientError.invalidResponse }
+    var onRequestLifecycleBound: (NornFleetLifecycleRequest, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord = { _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var onRegisterLifecycleTarget: (NornFleetTargetRegistration, String, String, NornMutationContext) async throws -> NornFleetRegisteredTarget = { _, _, _, _ in throw NornClientError.invalidResponse }
+    var onReadTargetRegistrationActor: (String, NornMutationContext) async throws -> NornFleetTargetRegistrationActor = { _, _ in throw NornClientError.invalidResponse }
+    var onRegisterLifecycleTargetBound: (NornFleetTargetRegistration, String, String, String, NornMutationContext) async throws -> NornFleetRegisteredTarget = { _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestLifecycleStage: (String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Stage = { _, _, _, _ in throw NornClientError.invalidResponse }
+    var onSelectLifecyclePlan: (String, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanSelection = { _, _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestLifecycleExecution: (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }
+    var onWithdrawLifecycleExecution: (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }
+    var onRetireLifecycleClaim: (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }
+    var onWithdrawExternalRemovalExecution: (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionWithdrawal = { _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestExternalRemovalExecution: (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestLifecyclePlanLaunch: (String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanLaunch = { _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestLifecyclePlanVerification: (String, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification = { _, _, _, _ in throw NornClientError.invalidResponse }
+    var onSelectLifecycleApprovalReview: (String, String, UInt64, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection = { _, _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var onPrepareLifecycleApproval: (String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalChallenge = { _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestLifecycleInterruptionInspection: (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestReviewedLifecycleInterruptionInspection: (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var onRequestLifecycleInspection: (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }
+    var onRetryLifecyclePlanVerification: (String, UInt64, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification = { _, _, _, _, _ in throw NornClientError.invalidResponse }
     var resources: [NornFleetResource] = []
     var resourcesError: String? = nil
     var rescanNotice: String? = nil
@@ -52,6 +133,13 @@ struct FleetFeatureView: View {
                     Button("Retry Connection", action: onRefresh)
                     SettingsLink { Text("Manage Connections…") }
                 }
+            } else if !isSupported && (lifecycleReadSupported || LifecycleRouteCompatibility.hasIncompatibleRoute(features: snapshot.capabilities.features, endpoints: snapshot.capabilities.endpoints)) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        ContentUnavailableView("Fleet inventory unavailable", systemImage: "server.rack", description: Text(lifecycleReadSupported ? "The authority can still read lifecycle operations." : "The Fleet inventory is unavailable."))
+                        lifecycleReader
+                    }.padding(20)
+                }
             } else if !isSupported && !ReleasePipelineFeaturePolicy.requiresManagedFleet(in: environmentID) {
                 ContentUnavailableView(
                     "Fleet not needed for local development",
@@ -65,10 +153,15 @@ struct FleetFeatureView: View {
                     description: Text("Upgrade this Norn server to a release that advertises the complete fleet contract.")
                 )
             } else if !inventory.configured {
-                ContentUnavailableView {
-                    Label("Connect norn-fleet", systemImage: "point.3.connected.trianglepath.dotted")
-                } description: {
-                    Text("Point Norn at a read-only norn.dev/fleet/v1 document. Cloud credentials remain in the protected runner.")
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        ContentUnavailableView {
+                            Label("Connect norn-fleet", systemImage: "point.3.connected.trianglepath.dotted")
+                        } description: {
+                            Text("Point Norn at a read-only norn.dev/fleet/v1 document. Cloud credentials remain in the protected runner.")
+                        }
+                        lifecycleReader
+                    }.padding(20)
                 }
             } else {
                 ScrollView {
@@ -91,6 +184,7 @@ struct FleetFeatureView: View {
                             isStale: isStale
                         )
                         poolGrid
+                        lifecycleReader
                         planHistory
                     }
                     .padding(20)
@@ -124,6 +218,33 @@ struct FleetFeatureView: View {
                 let succeeded = await onPlan(currentSelection.name, desired, size, reason, context)
                 return succeeded
             }
+        }
+    }
+
+    @ViewBuilder private var lifecycleReader: some View {
+        if LifecycleRouteCompatibility.hasIncompatibleRoute(features: snapshot.capabilities.features, endpoints: snapshot.capabilities.endpoints) {
+            Label("Some lifecycle controls are unavailable because the authority advertised an incompatible route. Check the authority and client versions.", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.secondary)
+        }
+        if lifecycleReadSupported, let profileID {
+            if lifecycleControllerPollSupported {
+                FleetControllerPollView(authority: lifecycleAuthority + ":" + profileID.uuidString, load: onReadLifecycleControllerPoll)
+            }
+            if draftRevisionPollSupported {
+                FleetDraftRevisionPollView(authority: lifecycleAuthority + ":" + profileID.uuidString, load: onReadDraftRevisionPoll)
+            }
+            if markerCandidateSupported {
+                FleetMarkerCandidateView(profileID: profileID, authority: lifecycleAuthority, canRequest: markerCandidateCanRequest,
+                                         issueContext: issueMutationContext, record: onRequestMarker, readRequest: onReadMarker, readReview: onReadMarkerReview,
+                                         challengeSupported: markerChallengeSupported, selectionSupported: markerReviewSelectionSupported,
+                                         readChallenge: onReadMarkerChallenge, requestChallenge: onRequestMarkerChallenge,
+                                         readSelection: onReadMarkerSelection, selectReview: onSelectMarkerReview, readApproval: onReadMarkerApproval)
+                    .id(LifecycleReaderIdentity(profileID: profileID, authority: lifecycleAuthority))
+            }
+            FleetLifecycleReader(profileID: profileID, authority: lifecycleAuthority, canBrowse: lifecycleDirectorySupported, list: onListLifecycle,
+                                 canRequest: lifecycleRequestSupported, canRegisterTarget: lifecycleTargetRegistrationSupported, canRequestStages: lifecycleStageRequestSupported, canRequestRefreshInputs: lifecycleRefreshInputsSupported, canRequestExecution: lifecycleExecutionRequestSupported, canWithdrawExecution: lifecycleExecutionWithdrawalSupported, canRetireClaim: lifecycleClaimRetirementSupported, canRequestExternalExecution: externalRemovalExecutionRequestSupported, canWithdrawExternalExecution: externalRemovalExecutionWithdrawalSupported, canLaunchPlan: lifecyclePlanLaunchSupported, canSelectPlan: lifecyclePlanSelectionSupported, canVerifyPlan: lifecyclePlanVerificationSupported, canRetryPlan: lifecyclePlanRetrySupported, canInspect: lifecycleInspectionSupported, canInspectInterruption: lifecycleInterruptionInspectionSupported, canInspectLifecycleInterruption: reviewedLifecycleInterruptionInspectionSupported, canChallenge: lifecycleApprovalChallengeSupported, canSelectReview: lifecycleApprovalReviewSupported, issueContext: issueMutationContext,
+                                 request: onRequestLifecycle, registerTarget: onRegisterLifecycleTarget, requestStage: onRequestLifecycleStage, requestExecution: onRequestLifecycleExecution, withdrawExecution: onWithdrawLifecycleExecution, retireClaim: onRetireLifecycleClaim, requestExternalExecution: onRequestExternalRemovalExecution, withdrawExternalExecution: onWithdrawExternalRemovalExecution, launchPlan: onRequestLifecyclePlanLaunch, selectPlan: onSelectLifecyclePlan, verifyPlan: onRequestLifecyclePlanVerification, retryPlan: onRetryLifecyclePlanVerification, inspect: onRequestLifecycleInspection, inspectInterruption: onRequestLifecycleInterruptionInspection, inspectLifecycleInterruption: onRequestReviewedLifecycleInterruptionInspection, prepareApproval: onPrepareLifecycleApproval, selectReview: onSelectLifecycleApprovalReview, canBrowseTargets: lifecycleTargetDirectorySupported, listTargets: onListLifecycleTargets, readTarget: onReadLifecycleTarget, load: onReadLifecycle, canBindRequestActor: lifecycleRequestActorSupported, readRequestActor: onReadLifecycleRequestActor, requestBound: onRequestLifecycleBound, canBindTargetActor: targetRegistrationActorSupported, readTargetActor: onReadTargetRegistrationActor, registerTargetBound: onRegisterLifecycleTargetBound, canReadTopologyDraft: lifecycleTopologyDraftSupported, loadTopologyDraft: onReadTopologyDraft, canReadTopologyDiagnostic: lifecycleTopologyDiagnosticSupported, loadTopologyDiagnostic: onReadTopologyDiagnostic, canReadTopologyRequest: lifecycleTopologyRequestSupported, canRequestTopologyDraft: canRequestTopologyDraft, loadTopologyRequest: onReadTopologyRequest, requestTopologyDraft: onRequestTopologyDraft, canReadTopologyDirectory: lifecycleTopologyDirectorySupported, loadTopologyDirectory: onReadTopologyDirectory, canReadDraftRevision: lifecycleDraftRevisionSupported, loadDraftRevision: onReadDraftRevision, canReadDraftRevisionRequest: lifecycleDraftRevisionRequestSupported, canRequestDraftRevision: canRequestDraftRevision, loadDraftRevisionRequest: onReadDraftRevisionRequest, submitDraftRevisionRequest: onRequestDraftRevision)
+                .id(LifecycleReaderIdentity(profileID: profileID, authority: lifecycleAuthority))
         }
     }
 

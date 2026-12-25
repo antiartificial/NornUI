@@ -17,6 +17,48 @@ nonisolated protocol NornClientProtocol: Sendable {
 	func rotateCredential() async throws -> NornIssuedToken
 	func revokeCredential() async throws
 	func fleetInventory() async throws -> NornFleetInventory
+	func fleetTargetDirectory(cursor: String) async throws -> NornFleetTargetDirectory
+	func fleetRegisteredTarget(id: String) async throws -> NornFleetRegisteredTarget
+	func fleetLifecycleDirectory(cursor: String) async throws -> NornFleetLifecycleDirectory
+	func fleetLifecycleControllerPoll() async throws -> NornFleetControllerPoll
+	func fleetDraftRevisionPoll() async throws -> NornFleetDraftRevisionPoll
+	func fleetLifecycleOperation(id: String) async throws -> NornFleetLifecycleRecord
+	func fleetTopologyDirectory(operation: NornFleetLifecycleRecord, cursor: String) async throws -> NornFleetTopologyDirectory
+	func fleetTopologyRequest(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyRequest
+	func requestFleetTopologyDraft(operation: NornFleetLifecycleRecord, draftID: String, change: NornFleetTopologyRequestChange, actorBinding: String) async throws -> NornFleetTopologyRequest
+	func fleetTopologyDiagnostic(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyDiagnostic
+	func fleetTopologyDraft(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyDraft
+	func fleetDraftRevision(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String) async throws -> NornFleetDraftRevision
+	func fleetDraftRevisionRequest(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String) async throws -> NornFleetDraftRevisionRequest
+	func requestFleetDraftRevision(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String, expectedCommit: String, actorBinding: String) async throws -> NornFleetDraftRevisionRequest
+	func requestFleetMarker(operation: String, candidate: String) async throws -> NornFleetMarkerRequest
+	func fleetMarkerRequest(operation: String, candidate: String) async throws -> NornFleetMarkerRequest
+	func fleetMarkerReview(request: NornFleetMarkerRequest) async throws -> NornFleetMarkerReview
+	func fleetMarkerChallenge(review: NornFleetMarkerReview, create: Bool) async throws -> NornFleetMarkerChallenge
+	func selectFleetMarkerReview(challenge: NornFleetMarkerChallenge, run: UInt64, replaces: UInt64) async throws -> NornFleetMarkerReviewSelection
+	func fleetMarkerSelection(challenge: NornFleetMarkerChallenge) async throws -> NornFleetMarkerReviewSelection
+	func fleetMarkerApproval(challenge: NornFleetMarkerChallenge, selection: NornFleetMarkerReviewSelection) async throws -> NornFleetMarkerApprovalObservation
+	func registerFleetLifecycleTarget(_ request: NornFleetTargetRegistration, idempotencyKey: String) async throws -> NornFleetRegisteredTarget
+	func fleetTargetRegistrationActor() async throws -> NornFleetTargetRegistrationActor
+	func registerFleetLifecycleTarget(_ request: NornFleetTargetRegistration, idempotencyKey: String, actorBinding: String?) async throws -> NornFleetRegisteredTarget
+	func requestFleetLifecycle(_ request: NornFleetLifecycleRequest, idempotencyKey: String) async throws -> NornFleetLifecycleRecord
+	func fleetLifecycleRequestActor() async throws -> NornFleetLifecycleRequestActor
+	func requestFleetLifecycle(_ request: NornFleetLifecycleRequest, idempotencyKey: String, actorBinding: String?) async throws -> NornFleetLifecycleRecord
+	func selectLifecycleApprovalReview(operationID:String,challenge:String,runID:UInt64,replacesID:UInt64) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection
+	func requestLifecycleApprovalChallenge(operationID: String) async throws -> NornFleetLifecycleRecord.ApprovalChallenge
+	func requestExternalRemovalInspection(operationID: String, attemptID: String, replacesID: String) async throws -> NornFleetLifecycleRecord.Inspection
+	func requestExternalRemovalInterruptionInspection(operationID: String, attemptID: String, replacesID: String) async throws -> NornFleetLifecycleRecord.Inspection
+	func requestLifecycleInterruptionInspection(operationID: String, attemptID: String, replacesID: String) async throws -> NornFleetLifecycleRecord.Inspection
+	func requestExternalRemovalStage(operationID: String, stage: String) async throws -> NornFleetLifecycleRecord.Stage
+	func selectLifecyclePlan(operationID: String, runID: UInt64) async throws -> NornFleetLifecycleRecord.PlanSelection
+	func requestLifecycleExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExecutionRequest
+	func withdrawLifecycleExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExecutionRequest
+	func retireLifecycleExecutionClaim(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExecutionRequest
+	func requestExternalRemovalExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionRequest
+	func withdrawExternalRemovalExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionWithdrawal
+	func requestLifecyclePlanLaunch(operationID: String) async throws -> NornFleetLifecycleRecord.PlanLaunch
+	func requestLifecyclePlanVerification(operationID: String, runID: UInt64) async throws -> NornFleetLifecycleRecord.PlanVerification
+	func retryLifecyclePlanVerification(operationID: String, runID: UInt64, attemptID: String) async throws -> NornFleetLifecycleRecord.PlanVerification
 	func fleetPlans() async throws -> [NornOperation]
 	func planFleetCapacity(pool: String, request: NornFleetPlanRequest, idempotencyKey: String) async throws -> NornOperation
 	func fleetReconciliations(planID: String) async throws -> NornFleetReconciliationList
@@ -64,6 +106,54 @@ extension NornClientProtocol {
 	func hostStatus() async throws -> NornHostStatus { throw NornClientError.invalidResponse }
 	func apps() async throws -> [NornAppStatus] { [] }
 	func fleetInventory() async throws -> NornFleetInventory { .unconfigured }
+	func fleetTargetDirectory(cursor: String) async throws -> NornFleetTargetDirectory { throw NornClientError.invalidResponse }
+	func fleetRegisteredTarget(id: String) async throws -> NornFleetRegisteredTarget { throw NornClientError.invalidResponse }
+	func fleetLifecycleDirectory(cursor: String) async throws -> NornFleetLifecycleDirectory { throw NornClientError.invalidResponse }
+	func fleetLifecycleControllerPoll() async throws -> NornFleetControllerPoll { throw NornClientError.invalidResponse }
+	func fleetDraftRevisionPoll() async throws -> NornFleetDraftRevisionPoll { throw NornClientError.invalidResponse }
+	func fleetLifecycleOperation(id: String) async throws -> NornFleetLifecycleRecord { throw NornClientError.invalidResponse }
+	func fleetTopologyDirectory(operation: NornFleetLifecycleRecord, cursor: String) async throws -> NornFleetTopologyDirectory { throw NornClientError.invalidResponse }
+	func fleetTopologyRequest(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyRequest { throw NornClientError.invalidResponse }
+	func requestFleetTopologyDraft(operation: NornFleetLifecycleRecord, draftID: String, change: NornFleetTopologyRequestChange, actorBinding: String) async throws -> NornFleetTopologyRequest { throw NornClientError.invalidResponse }
+	func fleetTopologyDiagnostic(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyDiagnostic { throw NornClientError.invalidResponse }
+	func fleetTopologyDraft(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyDraft { throw NornClientError.invalidResponse }
+	func fleetDraftRevision(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String) async throws -> NornFleetDraftRevision { throw NornClientError.invalidResponse }
+	func fleetDraftRevisionRequest(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String) async throws -> NornFleetDraftRevisionRequest { throw NornClientError.invalidResponse }
+	func requestFleetDraftRevision(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String, expectedCommit: String, actorBinding: String) async throws -> NornFleetDraftRevisionRequest { throw NornClientError.invalidResponse }
+	func requestFleetMarker(operation: String, candidate: String) async throws -> NornFleetMarkerRequest { throw NornClientError.invalidResponse }
+	func fleetMarkerRequest(operation: String, candidate: String) async throws -> NornFleetMarkerRequest { throw NornClientError.invalidResponse }
+	func fleetMarkerReview(request: NornFleetMarkerRequest) async throws -> NornFleetMarkerReview { throw NornClientError.invalidResponse }
+	func fleetMarkerChallenge(review: NornFleetMarkerReview, create: Bool) async throws -> NornFleetMarkerChallenge { throw NornClientError.invalidResponse }
+	func selectFleetMarkerReview(challenge: NornFleetMarkerChallenge, run: UInt64, replaces: UInt64) async throws -> NornFleetMarkerReviewSelection { throw NornClientError.invalidResponse }
+	func fleetMarkerSelection(challenge: NornFleetMarkerChallenge) async throws -> NornFleetMarkerReviewSelection { throw NornClientError.invalidResponse }
+	func fleetMarkerApproval(challenge: NornFleetMarkerChallenge, selection: NornFleetMarkerReviewSelection) async throws -> NornFleetMarkerApprovalObservation { throw NornClientError.invalidResponse }
+	func registerFleetLifecycleTarget(_ request: NornFleetTargetRegistration, idempotencyKey: String) async throws -> NornFleetRegisteredTarget { throw NornClientError.invalidResponse }
+	func fleetTargetRegistrationActor() async throws -> NornFleetTargetRegistrationActor { throw NornClientError.invalidResponse }
+	func registerFleetLifecycleTarget(_ request: NornFleetTargetRegistration, idempotencyKey: String, actorBinding: String?) async throws -> NornFleetRegisteredTarget {
+		guard actorBinding == nil else { throw NornClientError.invalidResponse }
+		return try await registerFleetLifecycleTarget(request, idempotencyKey: idempotencyKey)
+	}
+	func requestFleetLifecycle(_ request: NornFleetLifecycleRequest, idempotencyKey: String) async throws -> NornFleetLifecycleRecord { throw NornClientError.invalidResponse }
+	func fleetLifecycleRequestActor() async throws -> NornFleetLifecycleRequestActor { throw NornClientError.invalidResponse }
+	func requestFleetLifecycle(_ request: NornFleetLifecycleRequest, idempotencyKey: String, actorBinding: String?) async throws -> NornFleetLifecycleRecord {
+		guard actorBinding == nil else { throw NornClientError.invalidResponse }
+		return try await requestFleetLifecycle(request, idempotencyKey: idempotencyKey)
+	}
+	func selectLifecycleApprovalReview(operationID:String,challenge:String,runID:UInt64,replacesID:UInt64) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection { throw NornClientError.invalidResponse }
+	func requestLifecycleApprovalChallenge(operationID: String) async throws -> NornFleetLifecycleRecord.ApprovalChallenge { throw NornClientError.invalidResponse }
+	func requestExternalRemovalInspection(operationID: String, attemptID: String, replacesID: String) async throws -> NornFleetLifecycleRecord.Inspection { throw NornClientError.invalidResponse }
+	func requestExternalRemovalInterruptionInspection(operationID: String, attemptID: String, replacesID: String) async throws -> NornFleetLifecycleRecord.Inspection { throw NornClientError.invalidResponse }
+	func requestLifecycleInterruptionInspection(operationID: String, attemptID: String, replacesID: String) async throws -> NornFleetLifecycleRecord.Inspection { throw NornClientError.invalidResponse }
+	func requestExternalRemovalStage(operationID: String, stage: String) async throws -> NornFleetLifecycleRecord.Stage { throw NornClientError.invalidResponse }
+	func selectLifecyclePlan(operationID: String, runID: UInt64) async throws -> NornFleetLifecycleRecord.PlanSelection { throw NornClientError.invalidResponse }
+	func requestLifecycleExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExecutionRequest { throw NornClientError.invalidResponse }
+	func withdrawLifecycleExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExecutionRequest { throw NornClientError.invalidResponse }
+	func retireLifecycleExecutionClaim(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExecutionRequest { throw NornClientError.invalidResponse }
+	func requestExternalRemovalExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionRequest { throw NornClientError.invalidResponse }
+	func withdrawExternalRemovalExecution(operation: NornFleetLifecycleRecord) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionWithdrawal { throw NornClientError.invalidResponse }
+	func requestLifecyclePlanLaunch(operationID: String) async throws -> NornFleetLifecycleRecord.PlanLaunch { throw NornClientError.invalidResponse }
+	func requestLifecyclePlanVerification(operationID: String, runID: UInt64) async throws -> NornFleetLifecycleRecord.PlanVerification { throw NornClientError.invalidResponse }
+	func retryLifecyclePlanVerification(operationID: String, runID: UInt64, attemptID: String) async throws -> NornFleetLifecycleRecord.PlanVerification { throw NornClientError.invalidResponse }
 	func fleetPlans() async throws -> [NornOperation] { [] }
 	func planFleetCapacity(pool: String, request: NornFleetPlanRequest, idempotencyKey: String) async throws -> NornOperation { throw NornClientError.invalidResponse }
 	func fleetReconciliations(planID: String) async throws -> NornFleetReconciliationList {

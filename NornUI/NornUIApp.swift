@@ -52,11 +52,32 @@ struct NornUIApp: App {
         _appModel = State(initialValue: model)
     }
 
+    #if DEBUG
+    private var isTopologyLoopbackTest: Bool {
+        ProcessInfo.processInfo.environment["NORN_UI_FIXTURES"] == "1" && ProcessInfo.processInfo.environment["NORN_UI_TOPOLOGY_LOOPBACK"] == "1"
+    }
+    #endif
+
+    @ViewBuilder private var rootContent: some View {
+        #if DEBUG
+        if isTopologyLoopbackTest {
+            TopologyLoopbackUITestHarness()
+        } else {
+            ContentView(appModel: appModel)
+        }
+        #else
+        ContentView(appModel: appModel)
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
-            ContentView(appModel: appModel)
+            rootContent
                 .frame(minWidth: 900, minHeight: 600)
                 .onChange(of: scenePhase) { _, phase in
+                    #if DEBUG
+                    guard !isTopologyLoopbackTest else { return }
+                    #endif
                     if phase == .active {
                         Task { await appModel.refreshManagedCredentialIfNeeded() }
                     } else {
