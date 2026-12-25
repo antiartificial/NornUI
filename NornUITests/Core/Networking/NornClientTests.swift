@@ -964,11 +964,58 @@ final class NornClientTests: XCTestCase {
 
 		XCTAssertEqual(deployment.status, "ready")
 		XCTAssertTrue(deployment.canDeploy)
+		XCTAssertNil(deployment.timeline)
 		XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
 		XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/\(Self.localReviewID)/deployment")
 		XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
 		XCTAssertNil(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"))
 		XCTAssertNil(recorder.lastBody)
+	}
+
+	func testLocalDeploymentDecodesValidatedNewestFirstTimeline() async throws {
+		let timeline = #","timeline":[{"operationId":"local.operation:2","stage":"verified","observedAt":"2026-12-25T18:30:01.125Z","reason":""},{"operationId":"local_operation-1","stage":"starting","observedAt":"2026-12-25T18:30:00Z","reason":"operator-confirmed"}]"#
+		let body = String(Self.localDeploymentJSON.dropLast()) + timeline + "}"
+		NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+
+		let deployment = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+
+		XCTAssertEqual(deployment.timeline?.map(\.operationId), ["local.operation:2", "local_operation-1"])
+		XCTAssertEqual(deployment.timeline?.map(\.stage), ["verified", "starting"])
+	}
+
+	func testLocalDeploymentRejectsUnsafeOrMisorderedTimeline() async throws {
+		let invalidTimelines = [
+			#"[{"operationId":"bad id","stage":"verified","observedAt":"2026-12-25T18:30:01Z","reason":""}]"#,
+			#"[{"operationId":"operation-1","stage":"ready","observedAt":"2026-12-25T18:30:01Z","reason":""}]"#,
+			#"[{"operationId":"operation-2","stage":"verified","observedAt":"2026-12-25T18:30:00Z","reason":""},{"operationId":"operation-1","stage":"starting","observedAt":"2026-12-25T18:30:01Z","reason":""}]"#,
+			#"[{"operationId":"operation-1","stage":"blocked","observedAt":"2026-12-25T12:30:00-06:00","reason":""}]"#,
+			#"[{"operationId":"operation-1","stage":"blocked","observedAt":"2026-12-25T18:30:00Z","reason":"raw detail"}]"#
+		]
+
+		for timeline in invalidTimelines {
+			let body = String(Self.localDeploymentJSON.dropLast()) + ",\"timeline\":\(timeline)}"
+			NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+			do {
+				_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+				XCTFail("Expected unsafe local deployment timeline")
+			} catch let error as NornClientError {
+				XCTAssertEqual(error, .invalidResponse)
+			}
+		}
+	}
+
+	func testLocalDeploymentRejectsTimelineOverMaximumHistory() async throws {
+		let event = #"{"operationId":"operation-1","stage":"verified","observedAt":"2026-12-25T18:30:00Z","reason":""}"#
+		let timeline = Array(repeating: event, count: 33).joined(separator: ",")
+		let body = String(Self.localDeploymentJSON.dropLast()) + ",\"timeline\":[\(timeline)]}"
+		NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+
+		do {
+			_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+			XCTFail("Expected oversized local deployment timeline")
+		} catch let error as NornClientError {
+			XCTAssertEqual(error, .invalidResponse)
+		}
 	}
 
 	func testLocalDeploymentPostsExactBindingAndIdempotencyKey() async throws {
@@ -1437,7 +1484,20 @@ final class NornClientTests: XCTestCase {
         let state = try await client.localDeployment(reviewID: id)
         XCTAssertEqual(state.revision, info["candidateRevision"])
         XCTAssertEqual(state.digest, info["candidateDigest"])
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "interrupted" {
+            XCTAssertEqual(state.status, "attention")
+            XCTAssertTrue(state.canRecover)
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertEqual(state.timeline?.first?.stage, "verifying")
+            XCTAssertEqual(state.activeRevision, info["combinedRevision"])
+            return
+        }
         if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "1" {
+            XCTAssertEqual(state.timeline?.first?.stage, "verified")
+            XCTAssertTrue(state.timeline?.contains(where: { $0.reason == "worker_canary_failed" }) == true)
+            if ProcessInfo.processInfo.environment["NORN_LAB_INTERRUPTED"] == "1" {
+                XCTAssertTrue(state.timeline?.contains(where: { $0.reason == "interrupted_attempt" }) == true)
+            }
             XCTAssertEqual(state.status, "verified")
             XCTAssertEqual(state.activeRevision, state.revision)
             XCTAssertFalse(state.canDeploy)

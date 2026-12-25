@@ -130,6 +130,13 @@ nonisolated struct NornLocalDeploymentRequest: Codable, Hashable, Sendable {
 }
 
 nonisolated struct NornLocalDeployment: Codable, Hashable, Sendable {
+    nonisolated struct Event: Codable, Hashable, Sendable {
+        var operationId: String
+        var stage: String
+        var observedAt: String
+        var reason: String
+    }
+
     var reviewId: String
     var digest: String
     var revision: String
@@ -142,6 +149,7 @@ nonisolated struct NornLocalDeployment: Codable, Hashable, Sendable {
     var reason: String
     var canDeploy: Bool
     var canRecover: Bool
+    var timeline: [Event]? = nil
 }
 
 nonisolated struct NornLaunchReviewReceipt: Codable, Hashable, Sendable {

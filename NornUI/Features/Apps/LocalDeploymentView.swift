@@ -6,6 +6,8 @@ nonisolated enum NornLocalDeploymentLookup: Sendable {
 }
 
 struct LocalDeploymentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     let profileID: UUID?
     let review: NornLaunchReview
     let receipt: NornLaunchReviewReceipt
@@ -21,6 +23,8 @@ struct LocalDeploymentView: View {
     @State private var outcomeIsUncertain = false
     @State private var errorMessage: String?
     @State private var confirmationAction: String?
+    @State private var lookupID: UUID?
+    @State private var mutationAttemptID: UUID?
     @State private var mutationGate = NornProfileBoundMutationGate<NornLocalDeploymentRequest>()
 
     var body: some View {
@@ -35,6 +39,10 @@ struct LocalDeploymentView: View {
                     Label("The last reply was lost or invalid. Reconcile the saved state before starting another attempt.", systemImage: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
                         .foregroundStyle(.orange)
                 }
+
+                Text(Self.safeNextStep(for: deployment, outcomeIsUncertain: outcomeIsUncertain))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 HStack {
                     Button("Reconcile Status") { loadGrant() }.disabled(isWorking)
@@ -65,11 +73,30 @@ struct LocalDeploymentView: View {
         } message: {
             Text("This starts one explicit local-lab attempt using the exact granted revision and artifact. It does not run an external build or deploy to a real environment.")
         }
+        .task(id: review.id) { await refreshGrant() }
         .onChange(of: profileID) { _, _ in reset() }
         .onChange(of: review.id) { _, _ in reset() }
         .onChange(of: review.digest) { _, _ in reset() }
         .onChange(of: receipt.updatedAt) { _, _ in reset() }
         .onChange(of: canUseLocalExecutor) { _, allowed in if !allowed { reset() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                loadGrant()
+            } else if phase != .active, mutationAttemptID != nil {
+                mutationAttemptID = nil
+                isWorking = false
+                outcomeIsUncertain = true
+                errorMessage = "The app was interrupted during the attempt. Reconcile status to resume safely."
+            }
+        }
+        .task(id: automaticRefreshKey) {
+            guard automaticRefreshKey != nil else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                await refreshGrant()
+            }
+        }
     }
 
     @ViewBuilder
@@ -84,6 +111,37 @@ struct LocalDeploymentView: View {
         LabeledContent("Active revision", value: value.activeRevision.isEmpty ? "Not observed" : value.activeRevision).textSelection(.enabled)
         LabeledContent("Observed", value: value.observedAt.isEmpty ? "Not observed" : value.observedAt)
         if !value.reason.isEmpty { LabeledContent("Reason", value: value.reason) }
+
+        let history = Self.historyEvents(from: value)
+        if !history.isEmpty {
+            DisclosureGroup("Execution history (\(history.count))") {
+                ForEach(Array(history.enumerated()), id: \.offset) { _, event in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Label(Self.stageLabel(event.stage), systemImage: Self.stageIcon(event.stage))
+                            Spacer()
+                            Text(event.observedAt).foregroundStyle(.secondary)
+                        }
+                        Text(event.operationId)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if !event.reason.isEmpty {
+                            Text(event.reason).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+                Text("Historical observations for this revision, newest first.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var automaticRefreshKey: String? {
+        guard let deployment, Self.needsRunningRefresh(deployment) else { return nil }
+        return "\(deployment.operationId):\(deployment.status):\(deployment.observedAt)"
     }
 
     private var confirmationPresented: Binding<Bool> {
@@ -95,39 +153,47 @@ struct LocalDeploymentView: View {
     }
 
     private func loadGrant() {
+        Task { await refreshGrant() }
+    }
+
+    private func refreshGrant() async {
         guard !isWorking,
               Self.receiptMatches(review: review, receipt: receipt, requester: requester),
               canUseLocalExecutor,
               let context = issueMutationContext() else { return }
         isWorking = true
         errorMessage = nil
-        Task {
-            let lookup = await onLoad(review, receipt, context)
-            guard Self.receiptMatches(review: review, receipt: receipt, requester: requester) else {
+        cancelConfirmation()
+        let requestID = UUID()
+        lookupID = requestID
+        let lookup = await onLoad(review, receipt, context)
+        guard lookupID == requestID else { return }
+        lookupID = nil
+        guard Self.receiptMatches(review: review, receipt: receipt, requester: requester) else {
+            isWorking = false
+            return
+        }
+        switch lookup {
+        case .found(let value):
+            guard Self.grantMatches(value, review: review) else {
+                deployment = nil
+                grantIsMissing = false
+                errorMessage = "The returned grant does not match this exact review."
                 isWorking = false
                 return
             }
-            switch lookup {
-            case .found(let value):
-                guard Self.grantMatches(value, review: review) else {
-                    deployment = nil
-                    grantIsMissing = false
-                    errorMessage = "The returned grant does not match this exact review."
-                    isWorking = false
-                    return
-                }
-                deployment = value
-                grantIsMissing = false
-                outcomeIsUncertain = false
-            case .missing:
-                deployment = nil
-                grantIsMissing = true
-                outcomeIsUncertain = false
-            case nil:
-                errorMessage = "Could not confirm the local execution grant."
-            }
-            isWorking = false
+            deployment = value
+            grantIsMissing = false
+            outcomeIsUncertain = false
+        case .missing:
+            deployment = nil
+            grantIsMissing = true
+            outcomeIsUncertain = false
+        case nil:
+            outcomeIsUncertain = true
+            errorMessage = "Could not confirm the local execution grant."
         }
+        isWorking = false
     }
 
     private func presentConfirmation(action: String, deployment: NornLocalDeployment) {
@@ -140,7 +206,7 @@ struct LocalDeploymentView: View {
     }
 
     private func confirmMutation() {
-        guard let current = deployment,
+        guard !isWorking, let current = deployment,
               let request = mutationGate.confirmedIntent(
                 profileID: profileID,
                 isAuthorized: canUseLocalExecutor && !outcomeIsUncertain,
@@ -154,9 +220,13 @@ struct LocalDeploymentView: View {
         isWorking = true
         errorMessage = nil
         let idempotencyKey = "local-executor-\(UUID().uuidString.lowercased())"
+        let attemptID = UUID()
+        mutationAttemptID = attemptID
         Task {
-            if let result = await onPerform(review, receipt, request, idempotencyKey, context),
-               Self.grantMatches(result, review: review) {
+            let result = await onPerform(review, receipt, request, idempotencyKey, context)
+            guard mutationAttemptID == attemptID else { return }
+            mutationAttemptID = nil
+            if let result, Self.grantMatches(result, review: review) {
                 deployment = result
                 outcomeIsUncertain = false
             } else {
@@ -173,10 +243,13 @@ struct LocalDeploymentView: View {
     }
 
     private func reset() {
+        lookupID = nil
         mutationGate.invalidate()
         confirmationAction = nil
+        mutationAttemptID = nil
         deployment = nil
         grantIsMissing = false
+        isWorking = false
         outcomeIsUncertain = false
         errorMessage = nil
     }
@@ -205,5 +278,43 @@ struct LocalDeploymentView: View {
     static func requestMatchesGrant(_ request: NornLocalDeploymentRequest, grant: NornLocalDeployment) -> Bool {
         request.digest == grant.digest && request.revision == grant.revision
             && request.artifact == grant.artifact && request.target == grant.target
+    }
+
+    static func historyEvents(from deployment: NornLocalDeployment) -> [NornLocalDeployment.Event] {
+        Array((deployment.timeline ?? []).prefix(32))
+    }
+
+    static func needsRunningRefresh(_ deployment: NornLocalDeployment) -> Bool {
+        deployment.status == "running"
+    }
+
+    static func safeNextStep(for deployment: NornLocalDeployment, outcomeIsUncertain: Bool) -> String {
+        if outcomeIsUncertain {
+            return "Reconcile status before choosing any action. No attempt resumes automatically."
+        }
+        if needsRunningRefresh(deployment) {
+            return "This operation is still running. Status will refresh while this review remains open."
+        }
+        if deployment.canRecover {
+            return "Recovery is available. Review the history, then confirm one explicit recovery attempt."
+        }
+        if deployment.canDeploy {
+            return "Deployment is available. Review the history, then confirm one explicit deployment attempt."
+        }
+        if deployment.status == "verified" { return "Deployment verified. No further action is needed." }
+        return "No local action is currently allowed. Reconcile status after resolving the recorded reason."
+    }
+
+    private static func stageLabel(_ stage: String) -> String {
+        stage.capitalized.replacingOccurrences(of: "-", with: " ")
+    }
+
+    private static func stageIcon(_ stage: String) -> String {
+        switch stage {
+        case "verified": return "checkmark.circle.fill"
+        case "rolled-back": return "arrow.uturn.backward.circle"
+        case "blocked", "attention", "interrupted": return "exclamationmark.triangle.fill"
+        default: return "clock.arrow.circlepath"
+        }
     }
 }

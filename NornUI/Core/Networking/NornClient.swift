@@ -899,6 +899,7 @@ actor NornClient: NornClientProtocol {
 			  deployment.activeRevision.isEmpty || isLowerHex(deployment.activeRevision, count: 40),
 			  deployment.observedAt.isEmpty || validUTCDateTime(deployment.observedAt),
 			  deployment.reason.isEmpty || isSafeReason(deployment.reason),
+			  validLocalDeploymentTimeline(deployment.timeline),
 			  request.map({ deployment.digest == $0.digest
 				  && deployment.revision == $0.revision
 				  && deployment.artifact == $0.artifact
@@ -906,6 +907,36 @@ actor NornClient: NornClientProtocol {
 			throw NornClientError.invalidResponse
 		}
 		return deployment
+	}
+
+	private nonisolated static func validLocalDeploymentTimeline(_ timeline: [NornLocalDeployment.Event]?) -> Bool {
+		guard let timeline else { return true }
+		let stages = ["starting", "verifying", "promoting", "verified", "rolled-back", "blocked", "attention", "interrupted"]
+		guard timeline.count <= 32,
+			  timeline.allSatisfy({ event in
+				  isSafeOperationID(event.operationId)
+					  && stages.contains(event.stage)
+					  && validUTCDateTime(event.observedAt)
+					  && (event.reason.isEmpty || isSafeReason(event.reason))
+			  }) else { return false }
+		return zip(timeline, timeline.dropFirst()).allSatisfy { newer, older in
+			guard let newerDate = utcDate(newer.observedAt),
+				  let olderDate = utcDate(older.observedAt) else { return false }
+			return newerDate >= olderDate
+		}
+	}
+
+	private nonisolated static func isSafeOperationID(_ value: String) -> Bool {
+		let bytes = Array(value.utf8)
+		return !bytes.isEmpty && bytes.count <= 128 && bytes.allSatisfy { byte in
+			(byte >= 48 && byte <= 57)
+				|| (byte >= 65 && byte <= 90)
+				|| (byte >= 97 && byte <= 122)
+				|| byte == 46
+				|| byte == 58
+				|| byte == 95
+				|| byte == 45
+		}
 	}
 
 	private nonisolated static func isSHA256(_ value: String) -> Bool {
@@ -919,11 +950,15 @@ actor NornClient: NornClientProtocol {
 	}
 
 	private nonisolated static func validUTCDateTime(_ value: String) -> Bool {
-		guard value.hasSuffix("Z") else { return false }
+		utcDate(value) != nil
+	}
+
+	private nonisolated static func utcDate(_ value: String) -> Date? {
+		guard value.hasSuffix("Z") else { return nil }
 		let parser = ISO8601DateFormatter()
-		if parser.date(from: value) != nil { return true }
+		if let date = parser.date(from: value) { return date }
 		parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-		return parser.date(from: value) != nil
+		return parser.date(from: value)
 	}
 
 	private nonisolated static func isSafeReason(_ value: String) -> Bool {

@@ -41,6 +41,50 @@ final class LocalDeploymentViewTests: XCTestCase {
         XCTAssertFalse(LocalDeploymentView.grantMatches(grant, review: review))
     }
 
+    func testHistoryPreservesNewestFirstOrderAndCapsVisibleEvents() {
+        var grant = makeDeployment(canDeploy: false, canRecover: false)
+        grant.timeline = (0..<40).map { index in
+            NornLocalDeployment.Event(
+                operationId: "operation-\(index)",
+                stage: index == 0 ? "interrupted" : "verified",
+                observedAt: "2026-12-25T12:\(String(format: "%02d", index)):00Z",
+                reason: index == 0 ? "host-interrupted" : ""
+            )
+        }
+
+        let history = LocalDeploymentView.historyEvents(from: grant)
+
+        XCTAssertEqual(history.count, 32)
+        XCTAssertEqual(history.first?.operationId, "operation-0")
+        XCTAssertEqual(history.last?.operationId, "operation-31")
+        XCTAssertEqual(history.first?.stage, "interrupted")
+    }
+
+    func testCurrentStatusTakesPrecedenceOverHistory() {
+        var grant = makeDeployment(canDeploy: false, canRecover: false)
+        grant.status = "running"
+        grant.timeline = [event(stage: "verifying")]
+        XCTAssertTrue(LocalDeploymentView.needsRunningRefresh(grant))
+
+        grant.status = "attention"
+        grant.canRecover = true
+        XCTAssertTrue(LocalDeploymentView.safeNextStep(for: grant, outcomeIsUncertain: false).contains("confirm one explicit recovery attempt"))
+        XCTAssertFalse(LocalDeploymentView.needsRunningRefresh(grant))
+    }
+
+    func testSafeNextStepRequiresReconciliationAfterInterruptionAndExplicitConfirmationOtherwise() {
+        let recoverable = makeDeployment(canDeploy: false, canRecover: true)
+
+        XCTAssertEqual(
+            LocalDeploymentView.safeNextStep(for: recoverable, outcomeIsUncertain: true),
+            "Reconcile status before choosing any action. No attempt resumes automatically."
+        )
+        XCTAssertTrue(
+            LocalDeploymentView.safeNextStep(for: recoverable, outcomeIsUncertain: false)
+                .contains("confirm one explicit recovery attempt")
+        )
+    }
+
     private func makeReview() -> NornLaunchReview {
         let intent = NornLaunchIntent(name: "sample", source: "local", environment: "local", revision: revision, workloads: [])
         return NornLaunchReview(
@@ -83,6 +127,15 @@ final class LocalDeploymentViewTests: XCTestCase {
             reason: "",
             canDeploy: canDeploy,
             canRecover: canRecover
+        )
+    }
+
+    private func event(stage: String, reason: String = "") -> NornLocalDeployment.Event {
+        .init(
+            operationId: "operation-1",
+            stage: stage,
+            observedAt: "2026-12-25T12:00:00Z",
+            reason: reason
         )
     }
 }
