@@ -39,6 +39,8 @@ struct CreateAppSheet: View {
     @State private var statusRequestGeneration = 0
     @State private var didStartInitialReview = false
     @State private var mutationGate = NornProfileBoundMutationGate<NornCreateAppRequest>()
+    let canUseLocalExecutor: Bool
+    let localExecutorRequester: String?
     let issueMutationContext: () -> NornMutationContext?
     let onCreate: (NornCreateAppRequest, NornMutationContext) async -> Bool
     let onReview: (NornLaunchReviewRequest, NornMutationContext) async -> NornLaunchReview?
@@ -46,6 +48,8 @@ struct CreateAppSheet: View {
     let onReviewStatus: (String, NornMutationContext) async -> NornLaunchReviewStatusLookup?
     let onReviewRehearsal: (String, NornMutationContext) async -> NornRehearsalLookup?
     let onReviewAction: (String, String, NornLaunchReviewAction, String, NornMutationContext) async -> NornLaunchReviewReceipt?
+    let onLocalDeployment: (NornLaunchReview, NornLaunchReviewReceipt, NornMutationContext) async -> NornLocalDeploymentLookup?
+    let onPerformLocalDeployment: (NornLaunchReview, NornLaunchReviewReceipt, NornLocalDeploymentRequest, String, NornMutationContext) async -> NornLocalDeployment?
 
     private var normalizedName: String {
         name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
@@ -401,6 +405,22 @@ struct CreateAppSheet: View {
             if reviewReceipt?.status == .rehearsed {
                 rehearsalDetails(review)
             }
+        }
+
+        if !isInboxReview,
+           let receipt = reviewReceipt,
+           let requester = localExecutorRequester,
+           LocalDeploymentView.receiptMatches(review: review, receipt: receipt, requester: requester) {
+            LocalDeploymentView(
+                profileID: profileID,
+                review: review,
+                receipt: receipt,
+                requester: requester,
+                canUseLocalExecutor: canUseLocalExecutor,
+                issueMutationContext: issueMutationContext,
+                onLoad: onLocalDeployment,
+                onPerform: onPerformLocalDeployment
+            )
         }
     }
 

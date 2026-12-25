@@ -150,9 +150,10 @@ nonisolated struct NornCapabilities: Codable, Hashable, Sendable {
             var scopes: [String]
             var expiresAt: Date?
             var legacy: Bool?
+            var launchOperator: String? = nil
 
             enum CodingKeys: String, CodingKey {
-                case authenticated, subject, scopes, expiresAt, legacy
+                case authenticated, subject, scopes, expiresAt, legacy, launchOperator
                 case deviceID = "deviceId"
             }
         }
