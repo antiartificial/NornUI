@@ -111,7 +111,7 @@ struct FleetMarkerApprovalView: View {
                 if let challenge {
                     Text("Challenge SHA-256: \(challenge.bindingSha256)").textSelection(.enabled)
                     if workStaging, let url = URL(string: "https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-marker-review.yml") {
-                        Text("After the workflow is published and configured, request independent review with comment marker:\(challenge.bindingSha256).")
+                        Text("Verify the bot request on protected main and the reviewed revision. As antiartificial, run the same workflow with decision approve or deny, request_run_id set to the bot run ID, and challenge_sha256 set to \(challenge.bindingSha256). Submit only the successful approval run ID within 30 minutes.")
                         Link("Open protected GitHub workflow", destination: url)
                     }
                 }

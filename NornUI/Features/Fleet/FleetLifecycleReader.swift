@@ -567,7 +567,7 @@ struct FleetLifecycleReader: View {
                     if record.effectStart == nil {
                         Text("The challenge itself is not approval. State must be checked again before execution.")
                         if LifecycleManualPlanTarget.isWorkStagingReview(challenge.binding, targetID: record.targetId) {
-                            Text("After the review workflow is published and configured, run it only if protected main currently points to reviewed source revision \(challenge.binding.sourceCommit); this client has not verified main. Enter this challenge; the independent reviewer must use comment lifecycle:\(challenge.bindingSha256).")
+                            Text("Verify the bot request on protected main and the reviewed revision. As antiartificial, run the same workflow with decision approve or deny, request_run_id set to the bot run ID, and binding_sha256 set to \(challenge.bindingSha256). Submit only the successful approval run ID within 30 minutes.")
                             if let url=URL(string:"https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-lifecycle-review.yml") { Link("Open protected GitHub review", destination:url) }
                         } else {
                             Text("Work-staging review guidance is unavailable for this target or source revision. Confirm the appropriate protected review path.")
@@ -688,7 +688,7 @@ struct FleetLifecycleReader: View {
                     if request.binding.spacesWriterKeySHA256 != nil, request.binding.sourceManifestSHA256 != nil, record.admissionObservation == nil && record.approvalObservation == nil {
                         if LifecycleManualPlanTarget.isWorkStagingExternalReview(request.binding, targetID: record.targetId, account: record.plan?.account, source: record.sourceCommit),
                            let url = URL(string: "https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-external-removal-review.yml") {
-                            Text("When the protected workflow is enabled, run it only if protected main currently points to source revision \(record.sourceCommit); this client has not verified main. Set binding_sha256 to the review binding. The independent reviewer must use comment external-removal:\(request.approvalBindingSHA256).")
+                            Text("Verify the bot request on protected main and the reviewed revision. As antiartificial, run the same workflow with decision approve or deny, request_run_id set to the bot run ID, and binding_sha256 set to \(request.approvalBindingSHA256). Submit only the successful approval run ID within 30 minutes.")
                             Link("Open protected review workflow", destination: url)
                         } else {
                             Text("Work-staging reconciliation review guidance is unavailable for this target or source revision. Confirm the appropriate protected review path.")
