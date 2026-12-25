@@ -25,33 +25,31 @@ struct LocalDeploymentView: View {
     @State private var confirmationAction: String?
     @State private var lookupID: UUID?
     @State private var mutationAttemptID: UUID?
+    @State private var changeAnnouncement: String?
+    @State private var announcedChangeKey: String?
     @State private var mutationGate = NornProfileBoundMutationGate<NornLocalDeploymentRequest>()
 
     var body: some View {
         Section("Local execution") {
-            Label("Execution is separate from the recorded simulation. It requires an operator-provisioned grant for this exact review and expires server-side.", systemImage: "desktopcomputer.and.arrow.down")
+            Label("This step runs on the local guest. It requires a grant for this review.", systemImage: "desktopcomputer.and.arrow.down")
                 .foregroundStyle(.secondary)
 
             if let deployment {
                 deploymentDetails(deployment)
+
+                if let changeAnnouncement {
+                    Label(changeAnnouncement, systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Status update: \(changeAnnouncement)")
+                }
 
                 if outcomeIsUncertain {
                     Label("The last reply was lost or invalid. Reconcile the saved state before starting another attempt.", systemImage: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
                         .foregroundStyle(.orange)
                 }
 
-                Text(Self.safeNextStep(for: deployment, outcomeIsUncertain: outcomeIsUncertain))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack {
-                    Button("Reconcile Status") { loadGrant() }.disabled(isWorking)
-                    Spacer()
-                    Button("Recover Local Guest") { presentConfirmation(action: "recover", deployment: deployment) }
-                        .disabled(isWorking || outcomeIsUncertain || !deployment.canRecover)
-                    Button("Deploy to Local Guest") { presentConfirmation(action: "deploy", deployment: deployment) }
-                        .disabled(isWorking || outcomeIsUncertain || !deployment.canDeploy)
-                }
+                nextAction(deployment)
             } else if grantIsMissing {
                 Label("No local execution grant exists for this review.", systemImage: "lock")
                     .foregroundStyle(.secondary)
@@ -89,32 +87,49 @@ struct LocalDeploymentView: View {
                 errorMessage = "The app was interrupted during the attempt. Reconcile status to resume safely."
             }
         }
-        .task(id: automaticRefreshKey) {
-            guard automaticRefreshKey != nil else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
-                await refreshGrant()
-            }
-        }
     }
 
     @ViewBuilder
     private func deploymentDetails(_ value: NornLocalDeployment) -> some View {
-        LabeledContent("Grant", value: value.canDeploy || value.canRecover ? "Available" : "Held")
-        LabeledContent("Status", value: value.status.capitalized.replacingOccurrences(of: "-", with: " "))
-        LabeledContent("Target", value: value.target)
-        LabeledContent("Review digest", value: value.digest).textSelection(.enabled)
-        LabeledContent("Revision", value: value.revision).textSelection(.enabled)
-        LabeledContent("Artifact", value: value.artifact).textSelection(.enabled)
-        LabeledContent("Operation", value: value.operationId.isEmpty ? "Not started" : value.operationId).textSelection(.enabled)
-        LabeledContent("Active revision", value: value.activeRevision.isEmpty ? "Not observed" : value.activeRevision).textSelection(.enabled)
-        LabeledContent("Observed", value: value.observedAt.isEmpty ? "Not observed" : value.observedAt)
-        if !value.reason.isEmpty { LabeledContent("Reason", value: value.reason) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Label(Self.statusLabel(value.status), systemImage: Self.statusIcon(value.status))
+                    .font(.headline)
+                Spacer()
+                Text(value.canDeploy || value.canRecover ? "Grant available" : "Grant held")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            LabeledContent("Candidate revision", value: value.revision)
+                .textSelection(.enabled)
+            LabeledContent("Active revision", value: value.activeRevision.isEmpty ? "Not observed" : value.activeRevision)
+                .textSelection(.enabled)
+
+            activeHealth(value)
+
+            if let guidance = Self.reasonGuidance(value.reason) {
+                Label(guidance, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !value.reason.isEmpty {
+                LabeledContent("Current cause", value: Self.readableIdentifier(value.reason))
+            }
+        }
+        .padding(.vertical, 4)
+
+        DisclosureGroup("Deployment identifiers") {
+            LabeledContent("Target", value: value.target)
+            LabeledContent("Review digest", value: value.digest).textSelection(.enabled)
+            LabeledContent("Artifact", value: value.artifact).textSelection(.enabled)
+            LabeledContent("Operation", value: value.operationId.isEmpty ? "Not started" : value.operationId).textSelection(.enabled)
+            LabeledContent("Deployment observed", value: value.observedAt.isEmpty ? "Not reported" : value.observedAt)
+        }
 
         let history = Self.historyEvents(from: value)
         if !history.isEmpty {
-            DisclosureGroup("Execution history (\(history.count))") {
+            DisclosureGroup("Historical checkpoints (\(history.count))") {
                 ForEach(Array(history.enumerated()), id: \.offset) { _, event in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
@@ -132,16 +147,77 @@ struct LocalDeploymentView: View {
                     }
                     .padding(.vertical, 3)
                 }
-                Text("Historical observations for this revision, newest first.")
+                Text("Historical checkpoints are separate from the active revision health shown above. Newest first.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    private var automaticRefreshKey: String? {
-        guard let deployment, Self.needsRunningRefresh(deployment) else { return nil }
-        return "\(deployment.operationId):\(deployment.status):\(deployment.observedAt)"
+    @ViewBuilder
+    private func activeHealth(_ value: NornLocalDeployment) -> some View {
+        let health = value.diagnostics?.health
+        HStack(alignment: .firstTextBaseline) {
+            Label("Active health", systemImage: Self.healthIcon(health))
+            Spacer()
+            if Self.healthNeedsAttention(health) {
+                Text(Self.healthLabel(health)).foregroundStyle(.orange)
+            } else {
+                Text(Self.healthLabel(health)).foregroundStyle(.secondary)
+            }
+        }
+        if let diagnostics = value.diagnostics {
+            LabeledContent("Health checked", value: diagnostics.checkedAt.isEmpty ? "Not reported" : diagnostics.checkedAt)
+            LabeledContent("Repair", value: Self.repairLabel(diagnostics.repair))
+            if let alert = Self.alertGuidance(diagnostics.alert) {
+                Label(alert, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        } else {
+            Text("Active health diagnostics have not been reported.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func nextAction(_ value: NornLocalDeployment) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Next action")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(Self.safeNextStep(for: value, outcomeIsUncertain: outcomeIsUncertain))
+                .fixedSize(horizontal: false, vertical: true)
+
+            switch Self.recommendedAction(for: value, outcomeIsUncertain: outcomeIsUncertain) {
+            case "recover":
+                Button("Review and Recover Local Guest") { presentConfirmation(action: "recover", deployment: value) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isWorking)
+            case "deploy":
+                Button(value.status == "rolled-back" ? "Review and Retry" : "Review and Deploy to Local Guest") { presentConfirmation(action: "deploy", deployment: value) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isWorking)
+            case "refresh":
+                Button(outcomeIsUncertain ? "Reconcile Status" : "Refresh Status") { loadGrant() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isWorking)
+            default:
+                EmptyView()
+            }
+
+            if Self.recommendedAction(for: value, outcomeIsUncertain: outcomeIsUncertain) == "deploy"
+                || Self.recommendedAction(for: value, outcomeIsUncertain: outcomeIsUncertain) == "recover" {
+                Button("Refresh status") { loadGrant() }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                    .disabled(isWorking)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 86, alignment: .leading)
+        .padding(12)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var confirmationPresented: Binding<Bool> {
@@ -182,6 +258,7 @@ struct LocalDeploymentView: View {
                 isWorking = false
                 return
             }
+            recordChange(from: deployment, to: value)
             deployment = value
             grantIsMissing = false
             outcomeIsUncertain = false
@@ -227,6 +304,7 @@ struct LocalDeploymentView: View {
             guard mutationAttemptID == attemptID else { return }
             mutationAttemptID = nil
             if let result, Self.grantMatches(result, review: review) {
+                recordChange(from: deployment, to: result)
                 deployment = result
                 outcomeIsUncertain = false
             } else {
@@ -252,6 +330,20 @@ struct LocalDeploymentView: View {
         isWorking = false
         outcomeIsUncertain = false
         errorMessage = nil
+        changeAnnouncement = nil
+        announcedChangeKey = nil
+    }
+
+    private func recordChange(from previous: NornLocalDeployment?, to current: NornLocalDeployment) {
+        guard let previous else { return }
+        guard let announcement = Self.changeAnnouncement(from: previous, to: current) else {
+            changeAnnouncement = nil
+            return
+        }
+        let key = Self.materialStateKey(current)
+        guard announcedChangeKey != key else { return }
+        announcedChangeKey = key
+        changeAnnouncement = announcement
     }
 
     static func receiptMatches(review: NornLaunchReview, receipt: NornLaunchReviewReceipt, requester: String) -> Bool {
@@ -266,8 +358,14 @@ struct LocalDeploymentView: View {
             && grant.target == "local-guest"
     }
 
+    static func healthHold(_ deployment: NornLocalDeployment) -> Bool {
+        deployment.diagnostics?.health == "unhealthy" || deployment.diagnostics?.health == "unknown"
+    }
+
     static func actionIsAllowed(_ action: String, by grant: NornLocalDeployment) -> Bool {
-        action == "deploy" ? grant.canDeploy : action == "recover" && grant.canRecover
+        action == "deploy"
+            ? grant.canDeploy && !healthHold(grant) && !deploymentReasonBlocksDeploy(grant.reason)
+            : action == "recover" && grant.canRecover
     }
 
     static func request(action: String, deployment: NornLocalDeployment) -> NornLocalDeploymentRequest? {
@@ -293,16 +391,150 @@ struct LocalDeploymentView: View {
             return "Reconcile status before choosing any action. No attempt resumes automatically."
         }
         if needsRunningRefresh(deployment) {
-            return "This operation is still running. Status will refresh while this review remains open."
+            return "This operation is still running. Refresh when you are ready to check its current status."
         }
         if deployment.canRecover {
             return "Recovery is available. Review the history, then confirm one explicit recovery attempt."
         }
-        if deployment.canDeploy {
-            return "Deployment is available. Review the history, then confirm one explicit deployment attempt."
+        if actionIsAllowed("deploy", by: deployment) {
+            return deployment.status == "rolled-back"
+                ? "Review the failure before trying again."
+                : "Check the revision and artifact before confirming deployment."
         }
+        if let guidance = reasonGuidance(deployment.reason) { return guidance }
+        if healthHold(deployment) { return "Check the active worker, then refresh status before continuing." }
         if deployment.status == "verified" { return "Deployment verified. No further action is needed." }
         return "No local action is currently allowed. Reconcile status after resolving the recorded reason."
+    }
+
+    static func recommendedAction(for deployment: NornLocalDeployment, outcomeIsUncertain: Bool) -> String {
+        if outcomeIsUncertain || needsRunningRefresh(deployment) { return "refresh" }
+        if deployment.canRecover { return "recover" }
+        if actionIsAllowed("deploy", by: deployment) { return "deploy" }
+        return "refresh"
+    }
+
+    static func deploymentReasonBlocksDeploy(_ reason: String) -> Bool {
+        ["inventory_clock_skew", "inventory_unavailable", "admission_hold"].contains(normalized(reason))
+    }
+
+    static func reasonGuidance(_ reason: String) -> String? {
+        switch normalized(reason) {
+        case "inventory_clock_skew":
+            return "The guest clock is ahead. Sync the guest clock, then refresh status before deploying."
+        case "inventory_unavailable":
+            return "Guest inventory is unavailable. Restore inventory access, then refresh status before deploying."
+        case "admission_hold":
+            return "An admission hold blocks deployment. Resolve the hold, then refresh status."
+        default:
+            return nil
+        }
+    }
+
+    static func healthLabel(_ health: String?) -> String {
+        guard let health, !health.isEmpty else { return "Not reported" }
+        switch normalized(health) {
+        case "healthy": return "Healthy"
+        case "unhealthy": return "Unhealthy"
+        case "unknown": return "Unknown"
+        case "idle": return "Idle"
+        default: return "Unknown"
+        }
+    }
+
+    static func healthIcon(_ health: String?) -> String {
+        switch normalized(health ?? "") {
+        case "healthy": return "checkmark.circle.fill"
+        case "unhealthy": return "exclamationmark.octagon.fill"
+        case "idle": return "pause.circle"
+        default: return "questionmark.circle"
+        }
+    }
+
+    static func healthNeedsAttention(_ health: String?) -> Bool {
+        normalized(health ?? "") == "unhealthy"
+    }
+
+    static func repairLabel(_ repair: String) -> String {
+        switch normalized(repair) {
+        case "manual": return "Manual"
+        case "enabled": return "Enabled"
+        case "paused": return "Paused"
+        case "unknown": return "Unknown"
+        default: return repair.isEmpty ? "Not reported" : "Unknown"
+        }
+    }
+
+    static func alertGuidance(_ alert: String) -> String? {
+        switch normalized(alert) {
+        case "", "none": return nil
+        case "verified": return "The active revision is verified."
+        case "rollback": return "The candidate was rolled back."
+        case "attention": return "The active revision needs operator attention."
+        case "blocked": return "The active revision is blocked."
+        case "unhealthy": return "The active revision is unhealthy."
+        case "repair-paused": return "Automatic repair is paused."
+        case "unavailable": return "Active revision diagnostics are unavailable."
+        default: return "An unrecognized active revision alert was reported."
+        }
+    }
+
+    static func materialStateKey(_ deployment: NornLocalDeployment) -> String {
+        let diagnostics = deployment.diagnostics
+        let latest = deployment.timeline?.first
+        return [
+            deployment.status,
+            deployment.operationId,
+            deployment.activeRevision,
+            deployment.reason,
+            String(deployment.canDeploy),
+            String(deployment.canRecover),
+            diagnostics?.health ?? "",
+            diagnostics?.repair ?? "",
+            diagnostics?.alert ?? "",
+            latest?.operationId ?? "",
+            latest?.stage ?? "",
+            latest?.reason ?? ""
+        ].joined(separator: "\u{1f}")
+    }
+
+    static func changeAnnouncement(from previous: NornLocalDeployment, to current: NornLocalDeployment) -> String? {
+        guard materialStateKey(previous) != materialStateKey(current) else { return nil }
+        if previous.activeRevision != current.activeRevision {
+            return current.activeRevision.isEmpty
+                ? "The active revision is no longer reported."
+                : "The active revision changed to \(current.activeRevision)."
+        }
+        if previous.diagnostics?.health != current.diagnostics?.health {
+            return "Active revision health is now \(healthLabel(current.diagnostics?.health).lowercased())."
+        }
+        if previous.status != current.status {
+            return "Deployment status changed to \(statusLabel(current.status).lowercased())."
+        }
+        return "Local deployment details changed. Review the current status and next action."
+    }
+
+    static func readableIdentifier(_ value: String) -> String {
+        value.replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .capitalized
+    }
+
+    private static func normalized(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func statusLabel(_ status: String) -> String {
+        readableIdentifier(status)
+    }
+
+    private static func statusIcon(_ status: String) -> String {
+        switch normalized(status) {
+        case "verified": return "checkmark.circle.fill"
+        case "running": return "clock.arrow.circlepath"
+        case "blocked", "attention", "interrupted": return "exclamationmark.triangle.fill"
+        default: return "circle"
+        }
     }
 
     private static func stageLabel(_ stage: String) -> String {

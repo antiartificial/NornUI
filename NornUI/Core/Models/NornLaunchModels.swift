@@ -137,6 +137,13 @@ nonisolated struct NornLocalDeployment: Codable, Hashable, Sendable {
         var reason: String
     }
 
+    nonisolated struct Diagnostics: Codable, Hashable, Sendable {
+        var health: String
+        var checkedAt: String
+        var repair: String
+        var alert: String
+    }
+
     var reviewId: String
     var digest: String
     var revision: String
@@ -150,6 +157,7 @@ nonisolated struct NornLocalDeployment: Codable, Hashable, Sendable {
     var canDeploy: Bool
     var canRecover: Bool
     var timeline: [Event]? = nil
+    var diagnostics: Diagnostics? = nil
 }
 
 nonisolated struct NornLaunchReviewReceipt: Codable, Hashable, Sendable {

@@ -85,6 +85,79 @@ final class LocalDeploymentViewTests: XCTestCase {
         )
     }
 
+    func testInventorySafetyReasonsBlockDeployAndExplainResolution() throws {
+        for reason in ["inventory_clock_skew", "inventory_unavailable", "admission_hold"] {
+            var grant = makeDeployment(canDeploy: true, canRecover: false)
+            grant.reason = reason
+
+            XCTAssertFalse(LocalDeploymentView.actionIsAllowed("deploy", by: grant), reason)
+            XCTAssertNil(LocalDeploymentView.request(action: "deploy", deployment: grant), reason)
+            XCTAssertEqual(LocalDeploymentView.recommendedAction(for: grant, outcomeIsUncertain: false), "refresh")
+            XCTAssertNotNil(LocalDeploymentView.reasonGuidance(reason))
+        }
+
+        let clockGuidance = try XCTUnwrap(LocalDeploymentView.reasonGuidance("inventory_clock_skew"))
+        XCTAssertTrue(clockGuidance.contains("Sync the guest clock"))
+        XCTAssertTrue(clockGuidance.contains("refresh status"))
+    }
+
+    func testRunningDeploymentRequiresManualRefreshRatherThanPolling() {
+        var grant = makeDeployment(canDeploy: false, canRecover: false)
+        grant.status = "running"
+
+        XCTAssertEqual(LocalDeploymentView.recommendedAction(for: grant, outcomeIsUncertain: false), "refresh")
+        XCTAssertEqual(
+            LocalDeploymentView.safeNextStep(for: grant, outcomeIsUncertain: false),
+            "This operation is still running. Refresh when you are ready to check its current status."
+        )
+    }
+
+    func testActiveHealthAndRepairUseHonestLabels() {
+        XCTAssertEqual(LocalDeploymentView.healthLabel(nil), "Not reported")
+        XCTAssertEqual(LocalDeploymentView.healthLabel("healthy"), "Healthy")
+        XCTAssertEqual(LocalDeploymentView.healthLabel("unhealthy"), "Unhealthy")
+        XCTAssertEqual(LocalDeploymentView.healthLabel("unexpected"), "Unknown")
+        XCTAssertEqual(LocalDeploymentView.repairLabel("paused"), "Paused")
+        XCTAssertEqual(LocalDeploymentView.repairLabel(""), "Not reported")
+        XCTAssertEqual(LocalDeploymentView.alertGuidance("none"), nil)
+        XCTAssertNotNil(LocalDeploymentView.alertGuidance("repair-paused"))
+    }
+
+    func testChangeAnnouncementIgnoresObservationAndDiagnosticTimestamps() {
+        var previous = makeDeployment(canDeploy: true, canRecover: false)
+        previous.observedAt = "2026-12-25T12:00:00Z"
+        previous.diagnostics = .init(
+            health: "healthy",
+            checkedAt: "2026-12-25T12:00:00Z",
+            repair: "enabled",
+            alert: "none"
+        )
+        var refreshed = previous
+        refreshed.observedAt = "2026-12-25T12:01:00Z"
+        refreshed.diagnostics?.checkedAt = "2026-12-25T12:01:00Z"
+
+        XCTAssertEqual(LocalDeploymentView.materialStateKey(previous), LocalDeploymentView.materialStateKey(refreshed))
+        XCTAssertNil(LocalDeploymentView.changeAnnouncement(from: previous, to: refreshed))
+    }
+
+    func testChangeAnnouncementCallsOutActiveHealthNotHistoricalCheckpoint() {
+        var previous = makeDeployment(canDeploy: false, canRecover: false)
+        previous.diagnostics = .init(
+            health: "unknown",
+            checkedAt: "2026-12-25T12:00:00Z",
+            repair: "manual",
+            alert: "attention"
+        )
+        var current = previous
+        current.diagnostics?.health = "healthy"
+        current.diagnostics?.checkedAt = "2026-12-25T12:01:00Z"
+
+        XCTAssertEqual(
+            LocalDeploymentView.changeAnnouncement(from: previous, to: current),
+            "Active revision health is now healthy."
+        )
+    }
+
     private func makeReview() -> NornLaunchReview {
         let intent = NornLaunchIntent(name: "sample", source: "local", environment: "local", revision: revision, workloads: [])
         return NornLaunchReview(
@@ -137,5 +210,15 @@ final class LocalDeploymentViewTests: XCTestCase {
             observedAt: "2026-12-25T12:00:00Z",
             reason: reason
         )
+    }
+}
+
+extension LocalDeploymentViewTests {
+    func testUnhealthyWorkerTakesPriorityOverEarlierVerification() {
+        var grant = makeDeployment(canDeploy: true, canRecover: false)
+        grant.status = "verified"
+        grant.diagnostics = .init(health: "unhealthy", checkedAt: "2026-12-25T12:00:00Z", repair: "enabled", alert: "unhealthy")
+        XCTAssertFalse(LocalDeploymentView.actionIsAllowed("deploy", by: grant))
+        XCTAssertTrue(LocalDeploymentView.safeNextStep(for: grant, outcomeIsUncertain: false).contains("Check the active worker"))
     }
 }

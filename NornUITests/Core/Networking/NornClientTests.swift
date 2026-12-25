@@ -983,6 +983,40 @@ final class NornClientTests: XCTestCase {
 		XCTAssertEqual(deployment.timeline?.map(\.stage), ["verified", "starting"])
 	}
 
+	func testLocalDeploymentDecodesValidatedDiagnostics() async throws {
+		let diagnostics = #","diagnostics":{"health":"healthy","checkedAt":"2026-12-25T18:30:01.125Z","repair":"enabled","alert":"none"}"#
+		let body = String(Self.localDeploymentJSON.dropLast()) + diagnostics + "}"
+		NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+
+		let deployment = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+
+		XCTAssertEqual(deployment.diagnostics?.health, "healthy")
+		XCTAssertEqual(deployment.diagnostics?.checkedAt, "2026-12-25T18:30:01.125Z")
+		XCTAssertEqual(deployment.diagnostics?.repair, "enabled")
+		XCTAssertEqual(deployment.diagnostics?.alert, "none")
+	}
+
+	func testLocalDeploymentRejectsInvalidDiagnostics() async throws {
+		let invalidDiagnostics = [
+			#"{"health":"passing","checkedAt":"2026-12-25T18:30:01Z","repair":"enabled","alert":"none"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T12:30:01-06:00","repair":"enabled","alert":"none"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T18:30:01Z","repair":"automatic","alert":"none"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T18:30:01Z","repair":"enabled","alert":"warning"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T18:30:01Z","repair":"enabled"}"#
+		]
+
+		for diagnostics in invalidDiagnostics {
+			let body = String(Self.localDeploymentJSON.dropLast()) + ",\"diagnostics\":\(diagnostics)}"
+			NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+			do {
+				_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+				XCTFail("Expected invalid local deployment diagnostics")
+			} catch let error as NornClientError {
+				XCTAssertEqual(error, .invalidResponse)
+			}
+		}
+	}
+
 	func testLocalDeploymentRejectsUnsafeOrMisorderedTimeline() async throws {
 		let invalidTimelines = [
 			#"[{"operationId":"bad id","stage":"verified","observedAt":"2026-12-25T18:30:01Z","reason":""}]"#,
@@ -1081,7 +1115,10 @@ final class NornClientTests: XCTestCase {
 			Self.localDeploymentJSON.replacingOccurrences(of: Self.localReviewID, with: String(repeating: "e", count: 32)),
 			Self.localDeploymentJSON.replacingOccurrences(of: "\"status\":\"ready\"", with: "\"status\":\"simulated\""),
 			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"raw server error\""),
-			Self.localDeploymentJSON.replacingOccurrences(of: "\"observedAt\":\"\"", with: "\"observedAt\":\"2026-12-25T10:00:00-06:00\"")
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"observedAt\":\"\"", with: "\"observedAt\":\"2026-12-25T10:00:00-06:00\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"inventory_clock_skew\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"inventory_unavailable\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"admission_hold\"")
 		]
 
 		for body in invalidBodies {
@@ -1484,6 +1521,18 @@ final class NornClientTests: XCTestCase {
         let state = try await client.localDeployment(reviewID: id)
         XCTAssertEqual(state.revision, info["candidateRevision"])
         XCTAssertEqual(state.digest, info["candidateDigest"])
+		let stateDiagnostics = try XCTUnwrap(state.diagnostics)
+		XCTAssertTrue(["healthy", "unhealthy", "unknown", "idle"].contains(stateDiagnostics.health))
+		XCTAssertTrue(stateDiagnostics.checkedAt.hasSuffix("Z"))
+		XCTAssertTrue(["manual", "enabled", "paused", "unknown"].contains(stateDiagnostics.repair))
+		XCTAssertTrue(["none", "verified", "rollback", "attention", "blocked", "unhealthy", "repair-paused", "unavailable"].contains(stateDiagnostics.alert))
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "paused" {
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertEqual(stateDiagnostics.health, "unhealthy")
+            XCTAssertEqual(stateDiagnostics.alert, "unhealthy")
+            XCTAssertEqual(state.activeRevision, info["combinedRevision"])
+            return
+        }
         if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "interrupted" {
             XCTAssertEqual(state.status, "attention")
             XCTAssertTrue(state.canRecover)
@@ -1493,6 +1542,8 @@ final class NornClientTests: XCTestCase {
             return
         }
         if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "1" {
+            XCTAssertEqual(stateDiagnostics.health, "healthy")
+            XCTAssertEqual(stateDiagnostics.alert, "verified")
             XCTAssertEqual(state.timeline?.first?.stage, "verified")
             XCTAssertTrue(state.timeline?.contains(where: { $0.reason == "worker_canary_failed" }) == true)
             if ProcessInfo.processInfo.environment["NORN_LAB_INTERRUPTED"] == "1" {
@@ -1513,8 +1564,22 @@ final class NornClientTests: XCTestCase {
         XCTAssertEqual(result.status, "rolled-back")
         XCTAssertEqual(result.reason, "worker_canary_failed")
         XCTAssertEqual(result.activeRevision, info["combinedRevision"])
+		let resultDiagnostics = try XCTUnwrap(result.diagnostics)
+		XCTAssertEqual(resultDiagnostics.health, "healthy")
+		XCTAssertEqual(resultDiagnostics.repair, stateDiagnostics.repair)
+		XCTAssertEqual(resultDiagnostics.alert, "rollback")
+		XCTAssertTrue(resultDiagnostics.checkedAt.hasSuffix("Z"))
         let replay = try await client.performLocalDeployment(reviewID: id, request: request, idempotencyKey: key)
-        XCTAssertEqual(replay, result)
+		let replayDiagnostics = try XCTUnwrap(replay.diagnostics)
+		XCTAssertEqual(replayDiagnostics.health, resultDiagnostics.health)
+		XCTAssertEqual(replayDiagnostics.repair, resultDiagnostics.repair)
+		XCTAssertEqual(replayDiagnostics.alert, resultDiagnostics.alert)
+		XCTAssertTrue(replayDiagnostics.checkedAt.hasSuffix("Z"))
+		var stableReplay = replay
+		stableReplay.diagnostics = nil
+		var stableResult = result
+		stableResult.diagnostics = nil
+		XCTAssertEqual(stableReplay, stableResult)
     }
 
     private func makeClient() async throws -> NornClient {

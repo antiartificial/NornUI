@@ -889,6 +889,7 @@ actor NornClient: NornClientProtocol {
 		request: NornLocalDeploymentRequest? = nil
 	) throws -> NornLocalDeployment {
 		let statuses = ["ready", "running", "verified", "rolled-back", "blocked", "attention", "interrupted"]
+		let deployBlockingReasons = ["inventory_clock_skew", "inventory_unavailable", "admission_hold"]
 		guard deployment.reviewId == reviewID,
 			  isSHA256(deployment.digest),
 			  isLowerHex(deployment.revision, count: 40),
@@ -899,7 +900,9 @@ actor NornClient: NornClientProtocol {
 			  deployment.activeRevision.isEmpty || isLowerHex(deployment.activeRevision, count: 40),
 			  deployment.observedAt.isEmpty || validUTCDateTime(deployment.observedAt),
 			  deployment.reason.isEmpty || isSafeReason(deployment.reason),
+			  !deployBlockingReasons.contains(deployment.reason) || !deployment.canDeploy,
 			  validLocalDeploymentTimeline(deployment.timeline),
+			  validLocalDeploymentDiagnostics(deployment.diagnostics),
 			  request.map({ deployment.digest == $0.digest
 				  && deployment.revision == $0.revision
 				  && deployment.artifact == $0.artifact
@@ -907,6 +910,14 @@ actor NornClient: NornClientProtocol {
 			throw NornClientError.invalidResponse
 		}
 		return deployment
+	}
+
+	private nonisolated static func validLocalDeploymentDiagnostics(_ diagnostics: NornLocalDeployment.Diagnostics?) -> Bool {
+		guard let diagnostics else { return true }
+		return ["healthy", "unhealthy", "unknown", "idle"].contains(diagnostics.health)
+			&& validUTCDateTime(diagnostics.checkedAt)
+			&& ["manual", "enabled", "paused", "unknown"].contains(diagnostics.repair)
+			&& ["none", "verified", "rollback", "attention", "blocked", "unhealthy", "repair-paused", "unavailable"].contains(diagnostics.alert)
 	}
 
 	private nonisolated static func validLocalDeploymentTimeline(_ timeline: [NornLocalDeployment.Event]?) -> Bool {
