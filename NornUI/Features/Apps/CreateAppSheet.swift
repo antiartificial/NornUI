@@ -23,18 +23,20 @@ struct CreateAppSheet: View {
     @State private var selectedWorkloads = Set<String>()
     @State private var dockerfileMappings: [String: String] = [:]
     @State private var review: NornLaunchReview?
-    @State private var reviewReceipt: NornLaunchReviewReceipt?
+    @State private var reviewStatus: NornLaunchReviewStatusLookup?
     @State private var rehearsal: NornLaunchRehearsal?
     @State private var isReviewStale = false
+    @State private var statusCheckFailed = false
     @State private var isWorking = false
     @State private var errorMessage: String?
+    @State private var isConfirmingCancellation = false
     @State private var mutationGate = NornProfileBoundMutationGate<NornCreateAppRequest>()
     let issueMutationContext: () -> NornMutationContext?
     let onCreate: (NornCreateAppRequest, NornMutationContext) async -> Bool
     let onReview: (NornLaunchReviewRequest, NornMutationContext) async -> NornLaunchReview?
     let onResumeReview: (String, NornMutationContext) async -> NornLaunchReview?
-    let onReviewStatus: (String, NornMutationContext) async -> NornLaunchReviewReceipt?
-    let onReviewRehearsal: (String, NornMutationContext) async -> NornLaunchRehearsal?
+    let onReviewStatus: (String, NornMutationContext) async -> NornLaunchReviewStatusLookup?
+    let onReviewRehearsal: (String, NornMutationContext) async -> NornRehearsalLookup?
     let onReviewAction: (String, String, NornLaunchReviewAction, String, NornMutationContext) async -> NornLaunchReviewReceipt?
 
     private var normalizedName: String {
@@ -49,6 +51,7 @@ struct CreateAppSheet: View {
     private var trimmedRepository: String { repository.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedRef: String { ref.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isRepositoryValid: Bool { !normalizedName.isEmpty && !trimmedRepository.isEmpty && !trimmedRef.isEmpty && (review == nil || !selectedWorkloads.isEmpty) }
+    private var reviewReceipt: NornLaunchReviewReceipt? { reviewStatus?.receipt }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -103,6 +106,12 @@ struct CreateAppSheet: View {
         .padding(20)
         .frame(width: 600)
         .interactiveDismissDisabled(isWorking)
+        .confirmationDialog("Cancel this review?", isPresented: $isConfirmingCancellation) {
+            Button("Cancel Review", role: .destructive) { performReviewAction(.cancel) }
+            Button("Keep Review", role: .cancel) {}
+        } message: {
+            Text("This asks Norn to cancel the saved review as its requester. It does not dismiss this window or affect a deployment.")
+        }
         .onChange(of: profileID) { _, _ in invalidateAndDismiss() }
         .onChange(of: canCreate) { _, _ in invalidateAndDismiss() }
         .onChange(of: source) { _, _ in errorMessage = nil }
@@ -110,9 +119,10 @@ struct CreateAppSheet: View {
 
     private func changeSource() {
         review = nil
-        reviewReceipt = nil
+        reviewStatus = nil
         rehearsal = nil
         isReviewStale = false
+        statusCheckFailed = false
         ref = "main"
         dockerfileMappings = [:]
         selectedWorkloads = []
@@ -128,7 +138,10 @@ struct CreateAppSheet: View {
             } else if !review.isLocal || !review.isReady {
                 Button("Recheck Readiness") { createReview() }.disabled(!isRepositoryValid)
             } else {
-                switch reviewReceipt?.status {
+                if statusCheckFailed {
+                    Button("Check Review Status") { refreshReviewStatus() }
+                } else {
+                    switch reviewReceipt?.status {
                 case nil:
                     Button("Request Approval") { performReviewAction(.request) }
                         .disabled(!canRequestApproval(review))
@@ -141,6 +154,9 @@ struct CreateAppSheet: View {
                     Button("Refresh Rehearsal Result") { refreshRehearsal(review) }
                 case .rejected:
                     Button("Change Source") { changeSource() }
+                case .cancelled:
+                    Button("Change Source") { changeSource() }
+                    }
                 }
             }
         } else if !resumeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -269,8 +285,15 @@ struct CreateAppSheet: View {
                 }
                 Text(receiptMessage(receipt)).font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("No approval status has been loaded for this review.")
+                Text(reviewStatus == .missing
+                     ? "No approval request has been recorded for this review."
+                     : "No approval status has been loaded for this review.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if let status = reviewReceipt?.status, status == .pending || status == .approved {
+                Button("Cancel Review", role: .destructive) { isConfirmingCancellation = true }
+                    .disabled(isWorking || statusCheckFailed)
             }
 
             if reviewReceipt?.status == .rehearsed {
@@ -387,7 +410,7 @@ struct CreateAppSheet: View {
         isWorking = true
         errorMessage = nil
         Task {
-            if let result = await onReview(request, context) { apply(result) }
+            if let result = await onReview(request, context) { apply(result, status: .missing) }
             else { errorMessage = "The repository review could not be loaded. Review the server message and try again." }
             isWorking = false
         }
@@ -401,10 +424,17 @@ struct CreateAppSheet: View {
         Task {
             if let result = await onResumeReview(id, context) {
                 apply(result)
-                if let receipt = await onReviewStatus(result.id, context),
-                   receipt.digest == result.digest, receipt.reviewId == result.id,
+                if let status = await onReviewStatus(result.id, context),
+                   statusMatches(status, review: result),
                    review?.id == result.id, !isReviewStale {
-                    reviewReceipt = receipt
+                    reviewStatus = status
+                    statusCheckFailed = false
+                    if status.receipt?.status == .rehearsed {
+                        await loadLatestRehearsal(for: result, context: context)
+                    }
+                } else {
+                    statusCheckFailed = true
+                    errorMessage = "The review was restored, but its status is unavailable. Check the connection before taking an action."
                 }
             }
             else { errorMessage = "The saved review could not be loaded. Review the server message and try again." }
@@ -412,11 +442,12 @@ struct CreateAppSheet: View {
         }
     }
 
-    private func apply(_ result: NornLaunchReview) {
+    private func apply(_ result: NornLaunchReview, status: NornLaunchReviewStatusLookup? = nil) {
         review = result
-        reviewReceipt = nil
+        reviewStatus = status
         rehearsal = nil
         isReviewStale = false
+        statusCheckFailed = false
         name = result.scenario.plan.intent.name
         repository = result.scenario.plan.intent.source
         ref = result.scenario.plan.intent.revision ?? ref
@@ -430,12 +461,14 @@ struct CreateAppSheet: View {
 
     private func markReviewStale() {
         isReviewStale = true
-        reviewReceipt = nil
+        reviewStatus = nil
         rehearsal = nil
+        statusCheckFailed = false
     }
 
     private func canRequestApproval(_ review: NornLaunchReview) -> Bool {
-        review.isLocal && review.isReady && !isReviewStale && !isWorking && reviewReceipt == nil
+        review.isLocal && review.isReady && !isReviewStale && !isWorking && !statusCheckFailed
+            && (reviewStatus == .missing || reviewStatus == nil)
     }
 
     private func canSubmitDryRun(_ review: NornLaunchReview) -> Bool {
@@ -447,10 +480,18 @@ struct CreateAppSheet: View {
         isWorking = true
         errorMessage = nil
         Task {
-            if let receipt = await onReviewStatus(review.id, context), receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
-                reviewReceipt = receipt
-                if receipt.status != .rehearsed { rehearsal = nil }
+            if let status = await onReviewStatus(review.id, context),
+               statusMatches(status, review: review),
+               self.review?.id == review.id, !isReviewStale {
+                reviewStatus = status
+                statusCheckFailed = false
+                if status.receipt?.status == .rehearsed {
+                    await loadLatestRehearsal(for: review, context: context)
+                } else {
+                    rehearsal = nil
+                }
             } else {
+                statusCheckFailed = true
                 errorMessage = "Could not confirm the status of this review. Check the connection and try again."
             }
             isWorking = false
@@ -466,44 +507,69 @@ struct CreateAppSheet: View {
         isWorking = true
         errorMessage = nil
         Task {
-            if let result = await onReviewRehearsal(review.id, context),
-               result.reviewId == review.id,
-               result.operationId == operationID,
-               result.revision == revision,
-               self.review?.id == review.id,
-               self.review?.scenario.plan.intent.revision == revision,
-               reviewReceipt?.status == .rehearsed,
-               reviewReceipt?.operationId == operationID,
-               !isReviewStale {
-                rehearsal = result
-            } else {
-                errorMessage = "The local simulation result no longer matches this rehearsed review. Refresh the review status and try again."
-            }
+            await loadLatestRehearsal(for: review, context: context, operationID: operationID, revision: revision)
             isWorking = false
         }
     }
 
+    private func loadLatestRehearsal(
+        for review: NornLaunchReview,
+        context: NornMutationContext,
+        operationID: String? = nil,
+        revision: String? = nil
+    ) async {
+        guard let receipt = reviewReceipt,
+              receipt.status == .rehearsed,
+              let expectedOperationID = operationID ?? receipt.operationId,
+              let expectedRevision = revision ?? review.scenario.plan.intent.revision else { return }
+        let lookup = await onReviewRehearsal(review.id, context)
+        guard self.review?.id == review.id, reviewReceipt?.operationId == expectedOperationID, !isReviewStale else { return }
+        if case .missing? = lookup {
+            rehearsal = nil
+            errorMessage = "No simulation result has been recorded yet. Run the local simulation, then refresh."
+            return
+        }
+        if case .found(let result)? = lookup,
+           result.reviewId == review.id,
+           result.operationId == expectedOperationID,
+           result.revision == expectedRevision,
+           self.review?.id == review.id,
+           self.review?.scenario.plan.intent.revision == expectedRevision,
+           reviewReceipt?.status == .rehearsed,
+           reviewReceipt?.operationId == expectedOperationID,
+           !isReviewStale {
+            rehearsal = result
+        } else {
+            errorMessage = "Could not verify the current simulation result. Check your connection and refresh the review status."
+        }
+    }
+
     private func performReviewAction(_ action: NornLaunchReviewAction) {
-        guard let review, let context = issueMutationContext() else { return }
+        guard action.isRequesterAction,
+              !statusCheckFailed,
+              let review,
+              canPerform(action, on: review),
+              let context = issueMutationContext() else { return }
         isWorking = true
         errorMessage = nil
         let idempotencyKey = "launch-\(action.rawValue)-\(review.id)"
         Task {
             if let receipt = await onReviewAction(review.id, review.digest, action, idempotencyKey, context),
                receipt.reviewId == review.id, receipt.digest == review.digest, self.review?.id == review.id, !isReviewStale {
-                reviewReceipt = receipt
+                reviewStatus = .receipt(receipt)
+                statusCheckFailed = false
                 rehearsal = nil
             } else {
                 // The server may have accepted the action before the reply was lost.
-                if let receipt = await onReviewStatus(review.id, context),
-                   receipt.reviewId == review.id, receipt.digest == review.digest,
+                if let status = await onReviewStatus(review.id, context),
+                   statusMatches(status, review: review),
                    self.review?.id == review.id, !isReviewStale {
-                    reviewReceipt = receipt
-                    if action == .submit && receipt.status == .approved {
-                        errorMessage = "The dry run is still unconfirmed. Check the connection before retrying."
-                    }
+                    reviewStatus = status
+                    statusCheckFailed = true
+                    errorMessage = "The action outcome is uncertain. Review the confirmed status before taking another action."
                 } else {
-                    errorMessage = "Could not confirm the action. Check the connection and retry on this same review."
+                    statusCheckFailed = true
+                    errorMessage = "The action outcome is uncertain and status is unavailable. Check the connection before taking another action."
                 }
             }
             isWorking = false
@@ -516,7 +582,27 @@ struct CreateAppSheet: View {
         case .approved: "Approved for one local dry-run submission. No deployment is authorized."
         case .rejected: "The administrator rejected this digest. Change the source to address the decision."
         case .rehearsed: "The local rehearsal was recorded. No deployment was performed."
+        case .cancelled: "The requester cancelled this review. No further action is authorized."
         }
+    }
+
+    private func canPerform(_ action: NornLaunchReviewAction, on review: NornLaunchReview) -> Bool {
+        guard review.isLocal, review.isReady, !isReviewStale, !isWorking else { return false }
+        switch action {
+        case .request:
+            return reviewStatus == .missing || reviewStatus == nil
+        case .submit:
+            return reviewReceipt?.status == .approved
+        case .cancel:
+            return reviewReceipt?.status == .pending || reviewReceipt?.status == .approved
+        case .approve, .reject:
+            return false
+        }
+    }
+
+    private func statusMatches(_ status: NornLaunchReviewStatusLookup, review: NornLaunchReview) -> Bool {
+        guard let receipt = status.receipt else { return true }
+        return receipt.reviewId == review.id && receipt.digest == review.digest
     }
 
     private func invalidateAndDismiss() {

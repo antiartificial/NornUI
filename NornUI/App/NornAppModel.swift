@@ -658,14 +658,14 @@ final class NornAppModel {
 		}
 	}
 
-	func launchReviewStatus(id: String, context: NornMutationContext) async -> NornLaunchReviewReceipt? {
+	func launchReviewStatus(id: String, context: NornMutationContext) async -> NornLaunchReviewStatusLookup? {
 		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
 		let generation = context.connectionGeneration; let profileID = context.profileID
 		lastError = nil
 		do {
-			let receipt = try await client.launchReviewStatus(id: id)
+			let status = try await client.launchReviewStatus(id: id)
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
-			return receipt
+			return status
 		} catch {
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
 			lastError = error.localizedDescription
@@ -673,15 +673,18 @@ final class NornAppModel {
 		}
 	}
 
-	func launchReviewRehearsal(id: String, context: NornMutationContext) async -> NornLaunchRehearsal? {
+	func launchReviewRehearsal(id: String, context: NornMutationContext) async -> NornRehearsalLookup? {
 		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
 		let generation = context.connectionGeneration; let profileID = context.profileID
 		lastError = nil
 		do {
 			let rehearsal = try await client.launchReviewRehearsal(id: id)
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
-			return rehearsal
-		} catch {
+			return .found(rehearsal)
+        } catch let NornClientError.http(status, _, _) where status == 404 {
+            guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+            return .missing
+        } catch {
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
 			lastError = error.localizedDescription
 			return nil
@@ -695,7 +698,7 @@ final class NornAppModel {
 		idempotencyKey: String,
 		context: NornMutationContext
 	) async -> NornLaunchReviewReceipt? {
-		guard action == .request || action == .submit,
+		guard action.isRequesterAction,
 			  let client,
 			  isValidMutationContext(context, permits: canManageApps) else { return nil }
 		let generation = context.connectionGeneration; let profileID = context.profileID

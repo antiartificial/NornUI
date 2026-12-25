@@ -54,6 +54,14 @@ final class NornLaunchModelTests: XCTestCase {
         }
     }
 
+    func testOnlyRequesterActionsPassNativeActionGuard() {
+        XCTAssertTrue(NornLaunchReviewAction.request.isRequesterAction)
+        XCTAssertTrue(NornLaunchReviewAction.submit.isRequesterAction)
+        XCTAssertTrue(NornLaunchReviewAction.cancel.isRequesterAction)
+        XCTAssertFalse(NornLaunchReviewAction.approve.isRequesterAction)
+        XCTAssertFalse(NornLaunchReviewAction.reject.isRequesterAction)
+    }
+
     func testRehearsalDecodesLocalSimulationResult() throws {
         let rehearsal = try JSONDecoder().decode(NornLaunchRehearsal.self, from: Data(Self.rehearsalJSON.utf8))
 
@@ -113,5 +121,5 @@ final class NornLaunchModelTests: XCTestCase {
 }
 
 private extension NornLaunchReviewReceipt.Status {
-    static let allTestValues: [Self] = [.pending, .approved, .rejected, .rehearsed]
+    static let allTestValues: [Self] = [.pending, .approved, .rejected, .rehearsed, .cancelled]
 }

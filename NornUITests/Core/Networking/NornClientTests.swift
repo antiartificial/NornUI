@@ -736,12 +736,49 @@ final class NornClientTests: XCTestCase {
             return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "pending", reviewID: "review one"))
         }
 
-        let receipt = try await makeClient().launchReviewStatus(id: "review one")
+        let status = try await makeClient().launchReviewStatus(id: "review one")
+        let receipt = try XCTUnwrap(status.receipt)
 
         XCTAssertEqual(receipt.status, .pending)
         XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
         XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review%20one/status")
         XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+    }
+
+    func testLaunchReviewStatusDistinguishesMissingStatus() async throws {
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 404, body: #"{"error":"status not found"}"#)
+        }
+
+        let status = try await makeClient().launchReviewStatus(id: "review-1")
+
+        XCTAssertEqual(status, .missing)
+    }
+
+    func testLaunchReviewStatusDoesNotTreatOfflineAsMissing() async throws {
+        NornURLProtocol.setHandler { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+
+        do {
+            _ = try await makeClient().launchReviewStatus(id: "review-1")
+            XCTFail("Expected the transport failure to remain an error")
+        } catch let error as NornClientError {
+            guard case .transport = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
+    func testLaunchReviewStatusRequiresOperationForRehearsedReceipt() async throws {
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "rehearsed"))
+        }
+
+        do {
+            _ = try await makeClient().launchReviewStatus(id: "review-1")
+            XCTFail("Expected a rehearsed receipt without its operation to be rejected")
+        } catch let error as NornClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
     }
 
     func testLaunchReviewRehearsalUsesAuthenticatedReadOnlyRoute() async throws {
@@ -798,6 +835,25 @@ final class NornClientTests: XCTestCase {
         XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"), "launch-request-1")
         let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: String])
         XCTAssertEqual(payload, ["action": "request", "digest": "sha256:abc"])
+    }
+
+    func testLaunchReviewCancelUsesRequesterActionContract() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "cancelled"))
+        }
+
+        let receipt = try await makeClient().performLaunchReviewAction(
+            id: "review-1",
+            request: .init(action: .cancel, digest: "sha256:abc"),
+            idempotencyKey: "launch-cancel-review-1"
+        )
+
+        XCTAssertEqual(receipt.status, .cancelled)
+        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: String])
+        XCTAssertEqual(payload, ["action": "cancel", "digest": "sha256:abc"])
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"), "launch-cancel-review-1")
     }
 
 	func testCompatibilityRuntimeObservabilityUsesLogsAndRestartRoutes() async throws {

@@ -310,11 +310,15 @@ actor NornClient: NornClientProtocol {
 		return try Self.validatedLaunchReview(response)
 	}
 
-	func launchReviewStatus(id: String) async throws -> NornLaunchReviewReceipt {
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewStatusLookup {
 		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !value.isEmpty else { throw NornClientError.invalidResponse }
-		let response: NornLaunchReviewReceipt = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/status")
-		return try Self.validatedLaunchReceipt(response, reviewID: value)
+		do {
+			let response: NornLaunchReviewReceipt = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/status")
+			return .receipt(try Self.validatedLaunchReceipt(response, reviewID: value))
+		} catch let NornClientError.http(status, _, _) where status == 404 {
+			return .missing
+		}
 	}
 
 	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal {
@@ -732,6 +736,7 @@ actor NornClient: NornClientProtocol {
 		guard receipt.reviewId == reviewID,
 			  digest.map({ receipt.digest == $0 }) ?? !receipt.digest.isEmpty,
 			  !receipt.requester.isEmpty,
+			  receipt.status != .rehearsed || !(receipt.operationId ?? "").isEmpty,
 			  validLaunchTime(receipt.updatedAt) else {
 			throw NornClientError.invalidResponse
 		}
