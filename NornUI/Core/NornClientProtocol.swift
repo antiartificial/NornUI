@@ -31,8 +31,9 @@ nonisolated protocol NornClientProtocol: Sendable {
 	func deploymentSteps(deploymentID: String) async throws -> [NornDeploymentStep]
 	func createApp(_ request: NornCreateAppRequest) async throws -> NornAppMutationReceipt
 	func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview
+	func launchHistory(inbox: Bool) async throws -> [NornLaunchSummary]
 	func launchReview(id: String) async throws -> NornLaunchReview
-	func launchReviewStatus(id: String) async throws -> NornLaunchReviewReceipt
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewStatusLookup
 	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal
 	func performLaunchReviewAction(id: String, request: NornLaunchReviewActionRequest, idempotencyKey: String) async throws -> NornLaunchReviewReceipt
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt
@@ -81,8 +82,9 @@ extension NornClientProtocol {
 	func deploymentSteps(deploymentID: String) async throws -> [NornDeploymentStep] { [] }
 	func createApp(_ request: NornCreateAppRequest) async throws -> NornAppMutationReceipt { throw NornClientError.invalidResponse }
 	func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview { throw NornClientError.invalidResponse }
+	func launchHistory(inbox: Bool) async throws -> [NornLaunchSummary] { [] }
 	func launchReview(id: String) async throws -> NornLaunchReview { throw NornClientError.invalidResponse }
-	func launchReviewStatus(id: String) async throws -> NornLaunchReviewReceipt { throw NornClientError.invalidResponse }
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewStatusLookup { throw NornClientError.invalidResponse }
 	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal { throw NornClientError.invalidResponse }
 	func performLaunchReviewAction(id: String, request: NornLaunchReviewActionRequest, idempotencyKey: String) async throws -> NornLaunchReviewReceipt { throw NornClientError.invalidResponse }
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt { throw NornClientError.invalidResponse }

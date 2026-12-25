@@ -30,6 +30,18 @@ final class NornLaunchModelTests: XCTestCase {
         XCTAssertEqual((object["mappings"] as? [String: String])?["api"], "services/api/Dockerfile")
     }
 
+    func testLaunchSummaryDecodesHistoryAndSimulationFields() throws {
+        let summary = try JSONDecoder().decode(NornLaunchSummary.self, from: Data(Self.summaryJSON.utf8))
+
+        XCTAssertEqual(summary.id, "review-1")
+        XCTAssertEqual(summary.app, "orders")
+        XCTAssertEqual(summary.status, "rehearsed")
+        XCTAssertEqual(summary.requester, "operator-1")
+        XCTAssertEqual(summary.rehearsalStatus, "rolled-back")
+        XCTAssertEqual(summary.activeRevision, String(repeating: "b", count: 40))
+        XCTAssertEqual(summary.observedAt, "2026-12-24T18:30:02Z")
+    }
+
     func testReviewRequiresReadyAssessmentsAndLocalEnvironment() throws {
         var review = try JSONDecoder().decode(NornLaunchReview.self, from: Data(Self.readyReviewJSON.utf8))
 
@@ -52,6 +64,14 @@ final class NornLaunchModelTests: XCTestCase {
             XCTAssertEqual(receipt.status, status)
             XCTAssertEqual(receipt.updatedAt, "2026-12-24T18:30:00Z")
         }
+    }
+
+    func testOnlyRequesterActionsPassNativeActionGuard() {
+        XCTAssertTrue(NornLaunchReviewAction.request.isRequesterAction)
+        XCTAssertTrue(NornLaunchReviewAction.submit.isRequesterAction)
+        XCTAssertTrue(NornLaunchReviewAction.cancel.isRequesterAction)
+        XCTAssertFalse(NornLaunchReviewAction.approve.isRequesterAction)
+        XCTAssertFalse(NornLaunchReviewAction.reject.isRequesterAction)
     }
 
     func testRehearsalDecodesLocalSimulationResult() throws {
@@ -93,6 +113,22 @@ final class NornLaunchModelTests: XCTestCase {
         .replacingOccurrences(of: "\"status\":\"pending\"", with: "\"status\":\"unknown\"")
         .replacingOccurrences(of: "\"severity\":\"block\"", with: "\"severity\":\"info\"")
 
+    static let summaryJSON = """
+    {
+      "reviewId":"review-1",
+      "app":"orders",
+      "environment":"local",
+      "revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "status":"rehearsed",
+      "requester":"operator-1",
+      "updatedAt":"2026-12-24T18:30:03Z",
+      "operationId":"operation-1",
+      "rehearsalStatus":"rolled-back",
+      "activeRevision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "observedAt":"2026-12-24T18:30:02Z"
+    }
+    """
+
     static let rehearsalJSON = """
     {
       "reviewId":"review-1",
@@ -113,5 +149,5 @@ final class NornLaunchModelTests: XCTestCase {
 }
 
 private extension NornLaunchReviewReceipt.Status {
-    static let allTestValues: [Self] = [.pending, .approved, .rejected, .rehearsed]
+    static let allTestValues: [Self] = [.pending, .approved, .rejected, .rehearsed, .cancelled]
 }

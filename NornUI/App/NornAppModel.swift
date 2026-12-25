@@ -53,6 +53,23 @@ nonisolated private func captureRefreshValue<Value: Sendable>(
     }
 }
 
+nonisolated private enum NornLaunchHistoryRefreshValue: Sendable {
+    case value([NornLaunchSummary])
+    case failure(unavailable: Bool)
+}
+
+nonisolated private func captureLaunchHistoryValue(
+    _ operation: @escaping @Sendable () async throws -> [NornLaunchSummary]
+) async -> NornLaunchHistoryRefreshValue {
+    do {
+        return .value(try await operation())
+    } catch let NornClientError.http(status, _, _) where status == 404 || status == 405 {
+        return .failure(unavailable: true)
+    } catch {
+        return .failure(unavailable: false)
+    }
+}
+
 nonisolated private enum NornConnectionValidationError: LocalizedError, Sendable {
     case tokenRequiredForChangedServer
     case storedCredentialUnavailable
@@ -153,6 +170,12 @@ final class NornAppModel {
     var deploymentActivityError: String?
     var deploymentStepLoadingIDs: Set<String> = []
     var deploymentStepErrors: [String: String] = [:]
+    var launchHistory: [NornLaunchSummary] = []
+    var launchInbox: [NornLaunchSummary] = []
+    var launchHistoryError: String?
+    var isLaunchHistoryRefreshing = false
+    var selectedLaunchReviewID: String?
+    var isSelectedLaunchReviewInbox = false
     var isFleetRefreshing = false
     var selectedOperationID: String?
     var selectedAppName: String?
@@ -183,6 +206,9 @@ final class NornAppModel {
     @ObservationIgnored private var deploymentStepRequestID: UUID?
     @ObservationIgnored private var deploymentActivityRequestID: UUID?
     @ObservationIgnored private var isDeploymentActivityVisible = false
+    @ObservationIgnored private var launchHistoryTask: Task<Void, Never>?
+    @ObservationIgnored private var launchHistoryRequestID: UUID?
+    @ObservationIgnored private var isLaunchHistoryVisible = false
     @ObservationIgnored private var fleetTask: Task<Void, Never>?
     @ObservationIgnored private var overviewRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var overviewEventRefreshTask: Task<Void, Never>?
@@ -252,6 +278,7 @@ final class NornAppModel {
         deploymentActivityTask?.cancel()
         deploymentStepTask?.cancel()
         deploymentListTask?.cancel()
+        launchHistoryTask?.cancel()
         fleetTask?.cancel()
         overviewRefreshTask?.cancel()
         overviewEventRefreshTask?.cancel()
@@ -299,6 +326,8 @@ final class NornAppModel {
     var canRunPlatformMaintenance: Bool { hasScope("platform:operate") && !isFleetAuthorityOnly }
     var canRunHostAssurance: Bool { hasScope("host:operate") && !isFleetAuthorityOnly }
     var canManageApps: Bool { canWriteRuntime && appCreationSupported }
+    var canReadLaunchHistory: Bool { canReadRuntime && appCreationSupported && snapshot.capabilities.features.contains("guided-launch-v1") }
+    var canReviewLaunchInbox: Bool { canReadAudit && canReadLaunchHistory }
 
     /// Capture this on the main actor before scheduling a mutation Task.
     func issueMutationContext() -> NornMutationContext {
@@ -644,7 +673,7 @@ final class NornAppModel {
 	}
 
 	func launchReview(id: String, context: NornMutationContext) async -> NornLaunchReview? {
-		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		guard let client, isValidMutationContext(context, permits: canManageApps || canReviewLaunchInbox) else { return nil }
 		let generation = context.connectionGeneration; let profileID = context.profileID
 		lastError = nil
 		do {
@@ -658,14 +687,14 @@ final class NornAppModel {
 		}
 	}
 
-	func launchReviewStatus(id: String, context: NornMutationContext) async -> NornLaunchReviewReceipt? {
-		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+	func launchReviewStatus(id: String, context: NornMutationContext) async -> NornLaunchReviewStatusLookup? {
+		guard let client, isValidMutationContext(context, permits: canManageApps || canReviewLaunchInbox) else { return nil }
 		let generation = context.connectionGeneration; let profileID = context.profileID
 		lastError = nil
 		do {
-			let receipt = try await client.launchReviewStatus(id: id)
+			let status = try await client.launchReviewStatus(id: id)
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
-			return receipt
+			return status
 		} catch {
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
 			lastError = error.localizedDescription
@@ -673,15 +702,18 @@ final class NornAppModel {
 		}
 	}
 
-	func launchReviewRehearsal(id: String, context: NornMutationContext) async -> NornLaunchRehearsal? {
-		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+	func launchReviewRehearsal(id: String, context: NornMutationContext) async -> NornRehearsalLookup? {
+		guard let client, isValidMutationContext(context, permits: canManageApps || canReviewLaunchInbox) else { return nil }
 		let generation = context.connectionGeneration; let profileID = context.profileID
 		lastError = nil
 		do {
 			let rehearsal = try await client.launchReviewRehearsal(id: id)
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
-			return rehearsal
-		} catch {
+			return .found(rehearsal)
+        } catch let NornClientError.http(status, _, _) where status == 404 {
+            guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+            return .missing
+        } catch {
 			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
 			lastError = error.localizedDescription
 			return nil
@@ -695,9 +727,14 @@ final class NornAppModel {
 		idempotencyKey: String,
 		context: NornMutationContext
 	) async -> NornLaunchReviewReceipt? {
-		guard action == .request || action == .submit,
-			  let client,
-			  isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let isPermitted: Bool
+		if isSelectedLaunchReviewInbox {
+			isPermitted = !action.isRequesterAction && canReviewLaunchInbox
+		} else {
+			isPermitted = action.isRequesterAction ? canManageApps : canReviewLaunchInbox
+		}
+		guard let client,
+			  isValidMutationContext(context, permits: isPermitted) else { return nil }
 		let generation = context.connectionGeneration; let profileID = context.profileID
 		lastError = nil
 		do {
@@ -754,6 +791,7 @@ final class NornAppModel {
         stopHostMetricsPolling()
         stopFleetPolling()
         stopDeploymentActivityPolling()
+        stopLaunchHistoryPolling()
         client = nil
         clearConnectionScopedState()
         hostMetrics = nil
@@ -789,6 +827,7 @@ final class NornAppModel {
             startHostMetricsPollingIfNeeded()
             startFleetPollingIfNeeded()
             startDeploymentActivityPollingIfNeeded()
+            startLaunchHistoryPollingIfNeeded()
         } catch is CancellationError {
             return
         } catch {
@@ -828,6 +867,7 @@ final class NornAppModel {
                 startHostMetricsPollingIfNeeded()
                 startFleetPollingIfNeeded()
                 startDeploymentActivityPollingIfNeeded()
+                startLaunchHistoryPollingIfNeeded()
             } catch is CancellationError {
                 return
             } catch {
@@ -839,6 +879,7 @@ final class NornAppModel {
                 stopHostMetricsPolling()
                 stopFleetPolling()
                 stopDeploymentActivityPolling()
+                stopLaunchHistoryPolling()
                 return
             }
         } while shouldRefreshAgain && isCurrentConnection(generation: generation, profileID: profileID)
@@ -1688,6 +1729,8 @@ final class NornAppModel {
             stopHostMetricsPolling()
             stopFleetPolling()
             stopDeploymentActivityPolling()
+            stopLaunchHistoryPolling()
+            clearLaunchHistoryState()
             client = nil
             clearConnectionScopedState()
             connectionState = .idle
@@ -1733,6 +1776,8 @@ final class NornAppModel {
         stopHostMetricsPolling()
         stopFleetPolling()
         stopDeploymentActivityPolling()
+        stopLaunchHistoryPolling()
+        if previousID != id { clearLaunchHistoryState() }
         client = nil
         clearConnectionScopedState()
         stopOverviewUpdating()
@@ -1970,6 +2015,101 @@ final class NornAppModel {
         }
     }
 
+    func setLaunchHistoryVisible(_ isVisible: Bool, profileID: UUID?) {
+        guard profileID == selectedProfileID else { return }
+        isLaunchHistoryVisible = isVisible
+        if isVisible {
+            startLaunchHistoryPollingIfNeeded()
+        } else {
+            stopLaunchHistoryPolling()
+        }
+    }
+
+    func openLaunchReview(_ reviewID: String, isInbox: Bool) {
+        guard !reviewID.isEmpty, !isInbox || canReviewLaunchInbox else { return }
+        selectedLaunchReviewID = reviewID
+        isSelectedLaunchReviewInbox = isInbox
+        isShowingCreateApp = true
+    }
+
+    func beginCreatingApp() {
+        selectedLaunchReviewID = nil
+        isSelectedLaunchReviewInbox = false
+        isShowingCreateApp = true
+    }
+
+    func refreshLaunchHistory() async {
+        guard let client, isLaunchHistoryVisible, connectionState == .online,
+              canReadLaunchHistory, launchHistoryRequestID == nil else { return }
+        let generation = connectionGeneration
+        let profileID = selectedProfileID
+        let requestID = UUID()
+        launchHistoryRequestID = requestID
+        isLaunchHistoryRefreshing = true
+        defer {
+            if launchHistoryRequestID == requestID {
+                launchHistoryRequestID = nil
+                isLaunchHistoryRefreshing = false
+            }
+        }
+
+        async let historyResult = captureLaunchHistoryValue { try await client.launchHistory(inbox: false) }
+        async let inboxResult: NornLaunchHistoryRefreshValue = canReviewLaunchInbox
+            ? captureLaunchHistoryValue { try await client.launchHistory(inbox: true) }
+            : .value([])
+        let (history, inbox) = await (historyResult, inboxResult)
+        guard !Task.isCancelled, isLaunchHistoryVisible,
+              launchHistoryRequestID == requestID,
+              isCurrentConnection(generation: generation, profileID: profileID) else { return }
+
+        var failures: [String] = []
+        switch history {
+        case let .value(reviews): launchHistory = reviews
+        case let .failure(unavailable): failures.append(launchHistoryFailureMessage(unavailable: unavailable, label: "Review history"))
+        }
+        switch inbox {
+        case let .value(reviews): launchInbox = reviews
+        case let .failure(unavailable): failures.append(launchHistoryFailureMessage(unavailable: unavailable, label: "Reviewer inbox"))
+        }
+        launchHistoryError = failures.isEmpty ? nil : failures.joined(separator: " ")
+    }
+
+    private func launchHistoryFailureMessage(unavailable: Bool, label: String) -> String {
+        if unavailable {
+            return "\(label) is unavailable on this server."
+        }
+        return "\(label) could not refresh. Showing the last available information."
+    }
+
+    private func startLaunchHistoryPollingIfNeeded() {
+        guard isLaunchHistoryVisible, !isFixtureMode, connectionState == .online,
+              canReadLaunchHistory, client != nil, launchHistoryTask == nil else { return }
+        launchHistoryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isLaunchHistoryVisible else { return }
+                await self.refreshLaunchHistory()
+                do { try await Task.sleep(for: .seconds(15)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func stopLaunchHistoryPolling() {
+        launchHistoryTask?.cancel()
+        launchHistoryTask = nil
+        launchHistoryRequestID = nil
+        isLaunchHistoryRefreshing = false
+    }
+
+    private func clearLaunchHistoryState() {
+        launchHistory = []
+        launchInbox = []
+        launchHistoryError = nil
+        selectedLaunchReviewID = nil
+        isSelectedLaunchReviewInbox = false
+        isShowingCreateApp = false
+    }
+
     func selectDeployment(id: String?) {
         selectedDeploymentID = id
         deploymentStepTask?.cancel()
@@ -2197,6 +2337,7 @@ final class NornAppModel {
                     self.stopHostMetricsPolling()
                     self.stopFleetPolling()
                     self.stopDeploymentActivityPolling()
+                    self.stopLaunchHistoryPolling()
                 } catch is CancellationError {
                     return
                 } catch {
@@ -2207,6 +2348,7 @@ final class NornAppModel {
                     self.stopHostMetricsPolling()
                     self.stopFleetPolling()
                     self.stopDeploymentActivityPolling()
+                    self.stopLaunchHistoryPolling()
                 }
 
                 retry += 1
@@ -2222,6 +2364,7 @@ final class NornAppModel {
                     self.startHostMetricsPollingIfNeeded()
                     self.startFleetPollingIfNeeded()
                     self.startDeploymentActivityPollingIfNeeded()
+                    self.startLaunchHistoryPollingIfNeeded()
                     retry = 0
                 } catch is CancellationError {
                     return
@@ -2233,6 +2376,7 @@ final class NornAppModel {
                     self.stopHostMetricsPolling()
                     self.stopFleetPolling()
                     self.stopDeploymentActivityPolling()
+                    self.stopLaunchHistoryPolling()
                 }
             }
         }

@@ -14,6 +14,26 @@ nonisolated struct NornLaunchReviewRequest: Codable, Hashable, Sendable {
     var mappings: [String: String]
 }
 
+nonisolated struct NornLaunchSummary: Codable, Hashable, Sendable, Identifiable {
+    var reviewId: String
+    var app: String
+    var environment: String
+    var revision: String
+    var status: String
+    var requester: String?
+    var updatedAt: String?
+    var operationId: String?
+    var rehearsalStatus: String?
+    var activeRevision: String?
+    var observedAt: String?
+
+    var id: String { reviewId }
+}
+
+nonisolated struct NornLaunchSummaryList: Codable, Hashable, Sendable {
+    var reviews: [NornLaunchSummary]
+}
+
 nonisolated struct NornLaunchFinding: Codable, Hashable, Sendable, Identifiable {
     var code: String
     var severity: String
@@ -81,6 +101,11 @@ nonisolated enum NornLaunchReviewAction: String, Codable, Hashable, Sendable {
     case approve
     case reject
     case submit
+    case cancel
+
+    var isRequesterAction: Bool {
+        self == .request || self == .submit || self == .cancel
+    }
 }
 
 nonisolated struct NornLaunchReviewActionRequest: Codable, Hashable, Sendable {
@@ -94,6 +119,7 @@ nonisolated struct NornLaunchReviewReceipt: Codable, Hashable, Sendable {
         case approved
         case rejected
         case rehearsed
+        case cancelled
     }
 
     var reviewId: String
@@ -103,6 +129,16 @@ nonisolated struct NornLaunchReviewReceipt: Codable, Hashable, Sendable {
     var decider: String?
     var operationId: String?
     var updatedAt: String
+}
+
+nonisolated enum NornLaunchReviewStatusLookup: Hashable, Sendable {
+    case missing
+    case receipt(NornLaunchReviewReceipt)
+
+    var receipt: NornLaunchReviewReceipt? {
+        guard case let .receipt(receipt) = self else { return nil }
+        return receipt
+    }
 }
 
 nonisolated struct NornLaunchRehearsal: Codable, Hashable, Sendable {
@@ -151,4 +187,9 @@ nonisolated struct NornLaunchRehearsal: Codable, Hashable, Sendable {
     var verification: NornLaunchAssessment
     var events: [String]
     var updatedAt: String
+}
+
+nonisolated enum NornRehearsalLookup: Sendable {
+    case missing
+    case found(NornLaunchRehearsal)
 }
