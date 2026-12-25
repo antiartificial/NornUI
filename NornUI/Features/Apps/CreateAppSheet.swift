@@ -13,6 +13,8 @@ struct CreateAppSheet: View {
     let profileID: UUID?
     let canCreate: Bool
     let environment: String
+    var initialReviewID: String? = nil
+    var isInboxReview: Bool = false
     @State private var source: CreationSource = .blank
     @State private var name = ""
     @State private var kind: NornAppTemplateKind = .endpoint
@@ -30,6 +32,11 @@ struct CreateAppSheet: View {
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var isConfirmingCancellation = false
+    @State private var inboxDecision: NornLaunchReviewAction?
+    @State private var isPlanExpanded = false
+    @State private var didInspectPlan = false
+    @State private var statusRequestGeneration = 0
+    @State private var didStartInitialReview = false
     @State private var mutationGate = NornProfileBoundMutationGate<NornCreateAppRequest>()
     let issueMutationContext: () -> NornMutationContext?
     let onCreate: (NornCreateAppRequest, NornMutationContext) async -> Bool
@@ -51,24 +58,37 @@ struct CreateAppSheet: View {
     private var trimmedRepository: String { repository.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedRef: String { ref.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isRepositoryValid: Bool { !normalizedName.isEmpty && !trimmedRepository.isEmpty && !trimmedRef.isEmpty && (review == nil || !selectedWorkloads.isEmpty) }
+    private var isRepositoryMode: Bool { isInboxReview || source == .repository }
     private var reviewReceipt: NornLaunchReviewReceipt? { reviewStatus?.receipt }
+    private var pendingReviewPollingID: String? {
+        guard let review,
+              reviewReceipt?.status == .pending,
+              !isReviewStale,
+              !isWorking,
+              !statusCheckFailed else { return nil }
+        return "\(review.id):\(review.digest)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("Create App").font(.title2.weight(.semibold))
-                Text(source == .blank
+                Text(isInboxReview ? "Review Launch Request" : "Create App").font(.title2.weight(.semibold))
+                Text(isInboxReview
+                     ? "Inspect the disabled local plan before making an independent decision."
+                     : source == .blank
                      ? "Norn creates a safe InfraSpec draft with deployment disabled."
                      : "Analyze a repository and review the proposed launch scenario before creating anything.")
                     .foregroundStyle(.secondary)
             }
 
-            Picker("Creation source", selection: $source) {
-                ForEach(CreationSource.allCases) { Text($0.rawValue).tag($0) }
+            if !isInboxReview {
+                Picker("Creation source", selection: $source) {
+                    ForEach(CreationSource.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
 
-            if source == .blank { blankForm } else { repositoryForm }
+            if isRepositoryMode { repositoryForm } else { blankForm }
 
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).accessibilityLabel("Error: \(errorMessage)")
@@ -77,7 +97,7 @@ struct CreateAppSheet: View {
             HStack {
                 if isWorking {
                     ProgressView().controlSize(.small)
-                } else if source == .repository, let review, !isReviewStale {
+                } else if isRepositoryMode, let review, !isReviewStale {
                     if let rehearsal {
                         Text(rehearsal.status.rawValue.capitalized + " · Active " + rehearsal.activeRevision.prefix(8))
                             .font(.callout.monospacedDigit())
@@ -91,7 +111,7 @@ struct CreateAppSheet: View {
                 }
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(isWorking)
-                if source == .blank {
+                if !isRepositoryMode {
                     Button("Create Draft") { createBlankDraft() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!isBlankValid || isWorking || !canCreate)
@@ -112,9 +132,44 @@ struct CreateAppSheet: View {
         } message: {
             Text("This asks Norn to cancel the saved review as its requester. It does not dismiss this window or affect a deployment.")
         }
+        .confirmationDialog(inboxDecisionTitle, isPresented: inboxDecisionPresented) {
+            if let action = inboxDecision {
+                Button(action == .approve ? "Approve Local Rehearsal" : "Reject Review", role: action == .reject ? .destructive : nil) {
+                    inboxDecision = nil
+                    performReviewAction(action)
+                }
+            }
+            Button("Keep Reviewing", role: .cancel) { inboxDecision = nil }
+        } message: {
+            Text("Confirm the decision for this exact reviewed digest. Approval permits one local simulation only; it does not deploy, queue a runner, or grant requester authority.")
+        }
         .onChange(of: profileID) { _, _ in invalidateAndDismiss() }
         .onChange(of: canCreate) { _, _ in invalidateAndDismiss() }
         .onChange(of: source) { _, _ in errorMessage = nil }
+        .task(id: initialReviewID) {
+            guard !didStartInitialReview,
+                  let id = initialReviewID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty else { return }
+            didStartInitialReview = true
+            source = .repository
+            resumeID = id
+            await resumeReview(id)
+        }
+        .task(id: pendingReviewPollingID) {
+            guard let review, pendingReviewPollingID != nil else { return }
+            await pollPendingReview(review)
+        }
+    }
+
+    private var inboxDecisionPresented: Binding<Bool> {
+        Binding(
+            get: { inboxDecision != nil },
+            set: { if !$0 { inboxDecision = nil } }
+        )
+    }
+
+    private var inboxDecisionTitle: String {
+        inboxDecision == .approve ? "Approve this reviewed plan?" : "Reject this reviewed plan?"
     }
 
     private func changeSource() {
@@ -128,12 +183,28 @@ struct CreateAppSheet: View {
         selectedWorkloads = []
         errorMessage = nil
         resumeID = ""
+        isPlanExpanded = false
+        didInspectPlan = false
+        statusRequestGeneration += 1
     }
 
     @ViewBuilder
     private var repositoryAction: some View {
         if let review {
-            if isReviewStale {
+            if isInboxReview {
+                if statusCheckFailed {
+                    Button("Check Review Status") { refreshReviewStatus() }
+                } else if reviewReceipt?.status == .pending {
+                    HStack {
+                        Button("Reject") { inboxDecision = .reject }
+                            .disabled(!canPerform(.reject, on: review))
+                        Button("Approve Local Rehearsal") { inboxDecision = .approve }
+                            .disabled(!canPerform(.approve, on: review))
+                    }
+                } else {
+                    Button("Refresh Status") { refreshReviewStatus() }
+                }
+            } else if isReviewStale {
                 Button("Review Changes") { createReview() }.disabled(!isRepositoryValid)
             } else if !review.isLocal || !review.isReady {
                 Button("Recheck Readiness") { createReview() }.disabled(!isRepositoryValid)
@@ -159,6 +230,9 @@ struct CreateAppSheet: View {
                     }
                 }
             }
+        } else if isInboxReview {
+            Button("Open Saved Review") { resumeReview() }
+                .disabled(resumeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } else if !resumeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Button("Resume Review") { resumeReview() }
         } else {
@@ -183,18 +257,24 @@ struct CreateAppSheet: View {
 
     private var repositoryForm: some View {
         Form {
-            appNameField.disabled(review != nil)
+            appNameField.disabled(review != nil || isInboxReview)
             TextField("Repository", text: $repository, prompt: Text("https://github.com/owner/repository.git"))
-                .textContentType(.URL).disabled(review != nil)
-            TextField("Branch or full SHA", text: $ref, prompt: Text("main")).disabled(review != nil)
+                .textContentType(.URL).disabled(review != nil || isInboxReview)
+            TextField("Branch or full SHA", text: $ref, prompt: Text("main")).disabled(review != nil || isInboxReview)
 
             if let review {
-                Button("Change source") { changeSource() }.disabled(isWorking)
+                if !isInboxReview {
+                    Button("Change source") { changeSource() }.disabled(isWorking)
+                }
                 reviewDetails(review)
             } else {
                 LabeledContent("Resume review") {
                     TextField("Review ID", text: $resumeID).textFieldStyle(.roundedBorder)
                 }
+                Text(isInboxReview
+                     ? "Open the saved inbox review, inspect its disabled plan, then make an independent decision."
+                     : "Enter a saved review ID to continue, or provide repository details to begin a new review.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -209,8 +289,16 @@ struct CreateAppSheet: View {
         Section("Review") {
             LabeledContent("Review ID", value: review.id).textSelection(.enabled)
             LabeledContent("Environment", value: review.scenario.plan.intent.environment)
-            DisclosureGroup("Disabled plan") {
+            DisclosureGroup(isExpanded: Binding(
+                get: { isPlanExpanded },
+                set: {
+                    isPlanExpanded = $0
+                    if $0 { didInspectPlan = true }
+                }
+            )) {
                 Text(review.scenario.plan.specYaml).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            } label: {
+                Text("Disabled plan")
             }
             LabeledContent("Resolved revision", value: review.scenario.plan.intent.revision ?? "Not resolved")
             LabeledContent("Readiness", value: review.scenario.readiness.status)
@@ -230,6 +318,7 @@ struct CreateAppSheet: View {
                             if let port = workload.port { Text(verbatim: ":\(port)").foregroundStyle(.secondary) }
                         }
                     }
+                    .disabled(isInboxReview)
                     if !review.candidates.isEmpty {
                         Menu("Choose Dockerfile") {
                             ForEach(review.candidates, id: \.self) { path in
@@ -238,12 +327,24 @@ struct CreateAppSheet: View {
                                     markReviewStale()
                                 }
                             }
-                        }.disabled(!selectedWorkloads.contains(workload.name))
+                        }.disabled(isInboxReview || !selectedWorkloads.contains(workload.name))
                     }
                     TextField("Dockerfile path", text: dockerfileBinding(workload))
                         .textFieldStyle(.roundedBorder)
-                        .disabled(!selectedWorkloads.contains(workload.name))
+                        .disabled(isInboxReview || !selectedWorkloads.contains(workload.name))
                 }
+            }
+        }
+
+        Section("Guided progress") {
+            ProgressView(value: stageProgress)
+            LabeledContent("Stage", value: stageLabel)
+            Text(nextActionMessage).font(.caption).foregroundStyle(.secondary)
+            if reviewReceipt?.status == .pending {
+                Text("Status refreshes automatically while this review is visible, with increasing delay between checks.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Refresh Status Now") { refreshReviewStatus() }
+                    .disabled(isWorking)
             }
         }
 
@@ -291,7 +392,7 @@ struct CreateAppSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            if let status = reviewReceipt?.status, status == .pending || status == .approved {
+            if !isInboxReview, let status = reviewReceipt?.status, status == .pending || status == .approved {
                 Button("Cancel Review", role: .destructive) { isConfirmingCancellation = true }
                     .disabled(isWorking || statusCheckFailed)
             }
@@ -409,6 +510,7 @@ struct CreateAppSheet: View {
         )
         isWorking = true
         errorMessage = nil
+        statusRequestGeneration += 1
         Task {
             if let result = await onReview(request, context) { apply(result, status: .missing) }
             else { errorMessage = "The repository review could not be loaded. Review the server message and try again." }
@@ -417,27 +519,28 @@ struct CreateAppSheet: View {
     }
 
     private func resumeReview() {
-        guard let context = issueMutationContext() else { return }
         let id = resumeID.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { await resumeReview(id) }
+    }
+
+    private func resumeReview(_ id: String) async {
+        guard !id.isEmpty, let context = issueMutationContext() else { return }
         isWorking = true
         errorMessage = nil
-        Task {
-            if let result = await onResumeReview(id, context) {
-                apply(result)
-                if let status = await onReviewStatus(result.id, context),
-                   statusMatches(status, review: result),
-                   review?.id == result.id, !isReviewStale {
-                    reviewStatus = status
-                    statusCheckFailed = false
-                    if status.receipt?.status == .rehearsed {
-                        await loadLatestRehearsal(for: result, context: context)
-                    }
-                } else {
-                    statusCheckFailed = true
-                    errorMessage = "The review was restored, but its status is unavailable. Check the connection before taking an action."
-                }
+        statusRequestGeneration += 1
+        if let result = await onResumeReview(id, context), !Task.isCancelled {
+            apply(result)
+            if await loadReviewStatus(for: result, context: context, reportFailure: true),
+               reviewReceipt?.status == .rehearsed {
+                await loadLatestRehearsal(for: result, context: context)
+            } else if reviewStatus == nil, !statusCheckFailed {
+                statusCheckFailed = true
+                errorMessage = "The review was restored, but its status is unavailable. Check the connection before taking an action."
             }
-            else { errorMessage = "The saved review could not be loaded. Review the server message and try again." }
+        } else if !Task.isCancelled {
+            errorMessage = "The saved review could not be loaded. Review the server message and try again."
+        }
+        if !Task.isCancelled {
             isWorking = false
         }
     }
@@ -448,6 +551,7 @@ struct CreateAppSheet: View {
         rehearsal = nil
         isReviewStale = false
         statusCheckFailed = false
+        statusRequestGeneration += 1
         name = result.scenario.plan.intent.name
         repository = result.scenario.plan.intent.source
         ref = result.scenario.plan.intent.revision ?? ref
@@ -464,6 +568,7 @@ struct CreateAppSheet: View {
         reviewStatus = nil
         rehearsal = nil
         statusCheckFailed = false
+        statusRequestGeneration += 1
     }
 
     private func canRequestApproval(_ review: NornLaunchReview) -> Bool {
@@ -480,22 +585,60 @@ struct CreateAppSheet: View {
         isWorking = true
         errorMessage = nil
         Task {
-            if let status = await onReviewStatus(review.id, context),
-               statusMatches(status, review: review),
-               self.review?.id == review.id, !isReviewStale {
-                reviewStatus = status
-                statusCheckFailed = false
-                if status.receipt?.status == .rehearsed {
+            if await loadReviewStatus(for: review, context: context, reportFailure: true) {
+                if reviewReceipt?.status == .rehearsed {
                     await loadLatestRehearsal(for: review, context: context)
-                } else {
-                    rehearsal = nil
                 }
-            } else {
-                statusCheckFailed = true
-                errorMessage = "Could not confirm the status of this review. Check the connection and try again."
             }
             isWorking = false
         }
+    }
+
+    private func pollPendingReview(_ expectedReview: NornLaunchReview) async {
+        guard let context = issueMutationContext() else { return }
+        var attempt = 0
+        while !Task.isCancelled,
+              review?.id == expectedReview.id,
+              review?.digest == expectedReview.digest,
+              reviewReceipt?.status == .pending,
+              !isReviewStale {
+            do {
+                try await Task.sleep(for: .seconds(Self.pollingDelay(after: attempt)))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let loaded = await loadReviewStatus(for: expectedReview, context: context, reportFailure: false)
+            if loaded, reviewReceipt?.status != .pending { return }
+            attempt += 1
+        }
+    }
+
+    @discardableResult
+    private func loadReviewStatus(
+        for expectedReview: NornLaunchReview,
+        context: NornMutationContext,
+        reportFailure: Bool
+    ) async -> Bool {
+        statusRequestGeneration += 1
+        let generation = statusRequestGeneration
+        let status = await onReviewStatus(expectedReview.id, context)
+        guard !Task.isCancelled,
+              generation == statusRequestGeneration,
+              review?.id == expectedReview.id,
+              review?.digest == expectedReview.digest,
+              !isReviewStale else { return false }
+        guard let status, statusMatches(status, review: expectedReview) else {
+            if reportFailure {
+                statusCheckFailed = true
+                errorMessage = "Could not confirm the status of this review. Check the connection and try again."
+            }
+            return false
+        }
+        reviewStatus = status
+        rehearsal = nil
+        statusCheckFailed = false
+        return true
     }
 
     private func refreshRehearsal(_ review: NornLaunchReview) {
@@ -545,13 +688,14 @@ struct CreateAppSheet: View {
     }
 
     private func performReviewAction(_ action: NornLaunchReviewAction) {
-        guard action.isRequesterAction,
+        guard Self.allowsReviewAction(action, isInboxReview: isInboxReview),
               !statusCheckFailed,
               let review,
               canPerform(action, on: review),
               let context = issueMutationContext() else { return }
         isWorking = true
         errorMessage = nil
+        statusRequestGeneration += 1
         let idempotencyKey = "launch-\(action.rawValue)-\(review.id)"
         Task {
             if let receipt = await onReviewAction(review.id, review.digest, action, idempotencyKey, context),
@@ -596,7 +740,56 @@ struct CreateAppSheet: View {
         case .cancel:
             return reviewReceipt?.status == .pending || reviewReceipt?.status == .approved
         case .approve, .reject:
-            return false
+            return isInboxReview && didInspectPlan && reviewReceipt?.status == .pending
+        }
+    }
+
+    static func allowsReviewAction(_ action: NornLaunchReviewAction, isInboxReview: Bool) -> Bool {
+        if isInboxReview { return action == .approve || action == .reject }
+        return action.isRequesterAction
+    }
+
+    static func pollingDelay(after attempt: Int) -> TimeInterval {
+        min(pow(2, Double(max(1, attempt + 1))), 30)
+    }
+
+    private var stageProgress: Double {
+        switch reviewReceipt?.status {
+        case nil: 0.25
+        case .pending: 0.5
+        case .approved: 0.75
+        case .rehearsed, .rejected, .cancelled: 1
+        }
+    }
+
+    private var nextActionMessage: String {
+        if isReviewStale { return "Review the changed workload plan before requesting another approval." }
+        if statusCheckFailed { return "Refresh status manually before taking any action." }
+        if isInboxReview, !didInspectPlan { return "Open Disabled plan and inspect the exact local simulation plan before deciding." }
+        switch reviewReceipt?.status {
+        case nil:
+            return isInboxReview ? "Refresh status to confirm this inbox review is still pending." : "Request an independent administrator's approval for this digest."
+        case .pending:
+            return isInboxReview ? "Approve or reject this exact digest after inspecting its plan." : "Wait for an independent administrator; refresh manually if automatic status is delayed."
+        case .approved:
+            return isInboxReview ? "The requester can now submit one local simulation; no deployment is authorized." : "Submit the approved plan for one local simulation."
+        case .rehearsed:
+            return "Inspect the latest local simulation evidence. No deployed operation occurred."
+        case .rejected:
+            return isInboxReview ? "The decision is complete. The requester must revise the plan." : "Change the source or plan before creating a new review."
+        case .cancelled:
+            return "This review is closed. Start or open another review if needed."
+        }
+    }
+
+    private var stageLabel: String {
+        switch reviewReceipt?.status {
+        case nil: "Plan review"
+        case .pending: "Independent decision"
+        case .approved: "Local rehearsal ready"
+        case .rehearsed: "Simulation evidence"
+        case .rejected: "Decision complete"
+        case .cancelled: "Review closed"
         }
     }
 

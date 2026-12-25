@@ -13,6 +13,15 @@ struct AppsView: View {
     var isLoadingDeploymentActivity = false
     var onSelectDeployment: (String?) -> Void = { _ in }
     var onOpenDeployment: (NornDeployment) -> Void = { _ in }
+    var launchHistory: [NornLaunchSummary] = []
+    var launchInbox: [NornLaunchSummary] = []
+    var canReadLaunchHistory = false
+    var canReviewLaunchInbox = false
+    var isLaunchHistoryRefreshing = false
+    var launchHistoryError: String? = nil
+    var onRefreshLaunchHistory: () -> Void = {}
+    var onOpenLaunchReview: (NornLaunchSummary, Bool) -> Void = { _, _ in }
+    var onLaunchHistoryVisibilityChanged: (Bool) -> Void = { _ in }
 	@Binding var selectedAppName: String?
 	@Binding var selectedService: NornServiceSelection?
     var canCreate = false
@@ -86,6 +95,19 @@ struct AppsView: View {
     var body: some View {
         HSplitView {
             VStack(spacing: 0) {
+                if canReadLaunchHistory {
+                    LaunchHistoryView(
+                        reviews: launchHistory,
+                        inbox: launchInbox,
+                        selectedAppName: selectedAppName,
+                        canReviewInbox: canReviewLaunchInbox,
+                        isRefreshing: isLaunchHistoryRefreshing,
+                        errorMessage: launchHistoryError,
+                        onRefresh: onRefreshLaunchHistory,
+                        onOpenReview: onOpenLaunchReview
+                    )
+                    Divider()
+                }
                 inFlightStrip
                 draftStrip
                 appList
@@ -189,6 +211,8 @@ struct AppsView: View {
 			revealLinkedServiceIfNeeded()
 			normalizeSelection()
 		}
+        .onAppear { onLaunchHistoryVisibilityChanged(true) }
+        .onDisappear { onLaunchHistoryVisibilityChanged(false) }
         .task(id: "\(profileID?.uuidString ?? "none")/\(selectedDeployment?.id ?? "none")") {
             onSelectDeployment(selectedDeployment?.id)
         }

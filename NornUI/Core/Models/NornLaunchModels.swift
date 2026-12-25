@@ -14,6 +14,26 @@ nonisolated struct NornLaunchReviewRequest: Codable, Hashable, Sendable {
     var mappings: [String: String]
 }
 
+nonisolated struct NornLaunchSummary: Codable, Hashable, Sendable, Identifiable {
+    var reviewId: String
+    var app: String
+    var environment: String
+    var revision: String
+    var status: String
+    var requester: String?
+    var updatedAt: String?
+    var operationId: String?
+    var rehearsalStatus: String?
+    var activeRevision: String?
+    var observedAt: String?
+
+    var id: String { reviewId }
+}
+
+nonisolated struct NornLaunchSummaryList: Codable, Hashable, Sendable {
+    var reviews: [NornLaunchSummary]
+}
+
 nonisolated struct NornLaunchFinding: Codable, Hashable, Sendable, Identifiable {
     var code: String
     var severity: String

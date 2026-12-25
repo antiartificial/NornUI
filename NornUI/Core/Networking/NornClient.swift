@@ -303,6 +303,12 @@ actor NornClient: NornClientProtocol {
 		return try Self.validatedLaunchReview(response)
 	}
 
+	func launchHistory(inbox: Bool) async throws -> [NornLaunchSummary] {
+		let path = inbox ? "api/v1/launch/inbox" : "api/v1/launch/reviews"
+		let response: NornLaunchSummaryList = try await get(path)
+		return try Self.validatedLaunchHistory(response.reviews, inbox: inbox)
+	}
+
 	func launchReview(id: String) async throws -> NornLaunchReview {
 		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !value.isEmpty else { throw NornClientError.invalidResponse }
@@ -721,11 +727,52 @@ actor NornClient: NornClientProtocol {
 		return review
 	}
 
+	private nonisolated static func validatedLaunchHistory(
+		_ reviews: [NornLaunchSummary],
+		inbox: Bool
+	) throws -> [NornLaunchSummary] {
+		let statuses = ["draft", "pending", "approved", "rejected", "cancelled", "rehearsed", "unavailable"]
+		let rehearsalStatuses = ["verified", "rolled-back", "blocked", "interrupted"]
+		var reviewIDs = Set<String>()
+		var previousUpdate: Date?
+
+		guard reviews.count <= 100 else { throw NornClientError.invalidResponse }
+		for review in reviews {
+			guard !review.reviewId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  !review.app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  !review.environment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  !review.revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  statuses.contains(review.status),
+				  !inbox || review.status == "pending",
+				  reviewIDs.insert(review.reviewId).inserted,
+				  [review.requester, review.operationId, review.activeRevision]
+					.allSatisfy({ $0.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true }),
+				  review.rehearsalStatus.map(rehearsalStatuses.contains) ?? true,
+				  review.observedAt.map(validLaunchTime) ?? true else {
+				throw NornClientError.invalidResponse
+			}
+
+			if let updatedAt = review.updatedAt {
+				guard validLaunchTime(updatedAt),
+					  let update = launchDate(updatedAt),
+					  !inbox || (previousUpdate.map({ $0 >= update }) ?? true) else {
+					throw NornClientError.invalidResponse
+				}
+				previousUpdate = update
+			}
+		}
+		return reviews
+	}
+
 	private nonisolated static func validLaunchTime(_ value: String) -> Bool {
+		launchDate(value) != nil
+	}
+
+	private nonisolated static func launchDate(_ value: String) -> Date? {
         let parser = ISO8601DateFormatter()
-        if parser.date(from: value) != nil { return true }
+		if let date = parser.date(from: value) { return date }
         parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return parser.date(from: value) != nil
+		return parser.date(from: value)
     }
 
     private nonisolated static func validatedLaunchReceipt(
