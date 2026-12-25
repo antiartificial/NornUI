@@ -123,6 +123,54 @@ final class LocalDeploymentViewTests: XCTestCase {
         XCTAssertNotNil(LocalDeploymentView.alertGuidance("repair-paused"))
     }
 
+    func testDeployRequiresEligibleDiagnosticsWhenReported() {
+        var grant = makeDeployment(canDeploy: true, canRecover: false)
+
+        grant.diagnostics = .init(health: "healthy", checkedAt: "", repair: "enabled", alert: "none")
+        XCTAssertTrue(LocalDeploymentView.actionIsAllowed("deploy", by: grant))
+
+        grant.diagnostics = .init(health: "idle", checkedAt: "", repair: "manual", alert: "none")
+        XCTAssertTrue(LocalDeploymentView.actionIsAllowed("deploy", by: grant))
+
+        grant.diagnostics = .init(health: "healthy", checkedAt: "", repair: "paused", alert: "repair-paused")
+        XCTAssertFalse(LocalDeploymentView.actionIsAllowed("deploy", by: grant))
+        XCTAssertNil(LocalDeploymentView.request(action: "deploy", deployment: grant))
+
+        grant.diagnostics = .init(health: "healthy", checkedAt: "", repair: "unknown", alert: "unavailable")
+        XCTAssertFalse(LocalDeploymentView.actionIsAllowed("deploy", by: grant))
+
+        grant.diagnostics = .init(health: "unknown", checkedAt: "", repair: "enabled", alert: "unavailable")
+        XCTAssertFalse(LocalDeploymentView.actionIsAllowed("deploy", by: grant))
+    }
+
+    func testMissingDiagnosticsRemainLegacyCompatible() {
+        let grant = makeDeployment(canDeploy: true, canRecover: false)
+
+        XCTAssertTrue(LocalDeploymentView.actionIsAllowed("deploy", by: grant))
+        XCTAssertEqual(LocalDeploymentView.recommendedAction(for: grant, outcomeIsUncertain: false), "deploy")
+    }
+
+    func testRepairWarningTakesPriorityOverVerifiedSuccess() {
+        var grant = makeDeployment(canDeploy: true, canRecover: false)
+        grant.status = "verified"
+        grant.diagnostics = .init(health: "healthy", checkedAt: "", repair: "paused", alert: "verified")
+
+        XCTAssertEqual(LocalDeploymentView.recommendedAction(for: grant, outcomeIsUncertain: false), "refresh")
+        XCTAssertEqual(
+            LocalDeploymentView.safeNextStep(for: grant, outcomeIsUncertain: false),
+            "Automatic repair is paused. Review the last attempt and resolve the repair failure before deploying."
+        )
+    }
+
+    func testRecoverRemainsAvailableDespiteDiagnosticsHold() {
+        var grant = makeDeployment(canDeploy: true, canRecover: true)
+        grant.diagnostics = .init(health: "unknown", checkedAt: "", repair: "paused", alert: "unavailable")
+
+        XCTAssertTrue(LocalDeploymentView.actionIsAllowed("recover", by: grant))
+        XCTAssertEqual(LocalDeploymentView.recommendedAction(for: grant, outcomeIsUncertain: false), "recover")
+        XCTAssertNotNil(LocalDeploymentView.request(action: "recover", deployment: grant))
+    }
+
     func testChangeAnnouncementIgnoresObservationAndDiagnosticTimestamps() {
         var previous = makeDeployment(canDeploy: true, canRecover: false)
         previous.observedAt = "2026-12-25T12:00:00Z"

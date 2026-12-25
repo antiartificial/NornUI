@@ -96,7 +96,7 @@ struct LocalDeploymentView: View {
                 Label(Self.statusLabel(value.status), systemImage: Self.statusIcon(value.status))
                     .font(.headline)
                 Spacer()
-                Text(value.canDeploy || value.canRecover ? "Grant available" : "Grant held")
+                Text(Self.actionIsAllowed("deploy", by: value) || Self.actionIsAllowed("recover", by: value) ? "Grant available" : "Grant held")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -169,7 +169,11 @@ struct LocalDeploymentView: View {
         if let diagnostics = value.diagnostics {
             LabeledContent("Health checked", value: diagnostics.checkedAt.isEmpty ? "Not reported" : diagnostics.checkedAt)
             LabeledContent("Repair", value: Self.repairLabel(diagnostics.repair))
-            if let alert = Self.alertGuidance(diagnostics.alert) {
+            if let guidance = Self.diagnosticsGuidance(value) {
+                Label(guidance, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if let alert = Self.alertGuidance(diagnostics.alert) {
                 Label(alert, systemImage: "exclamationmark.circle")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -359,12 +363,18 @@ struct LocalDeploymentView: View {
     }
 
     static func healthHold(_ deployment: NornLocalDeployment) -> Bool {
-        deployment.diagnostics?.health == "unhealthy" || deployment.diagnostics?.health == "unknown"
+        guard let diagnostics = deployment.diagnostics else { return false }
+        return !["healthy", "idle"].contains(normalized(diagnostics.health))
+    }
+
+    static func repairHold(_ deployment: NornLocalDeployment) -> Bool {
+        guard let diagnostics = deployment.diagnostics else { return false }
+        return !["enabled", "manual"].contains(normalized(diagnostics.repair))
     }
 
     static func actionIsAllowed(_ action: String, by grant: NornLocalDeployment) -> Bool {
         action == "deploy"
-            ? grant.canDeploy && !healthHold(grant) && !deploymentReasonBlocksDeploy(grant.reason)
+            ? grant.canDeploy && !healthHold(grant) && !repairHold(grant) && !deploymentReasonBlocksDeploy(grant.reason)
             : action == "recover" && grant.canRecover
     }
 
@@ -402,7 +412,7 @@ struct LocalDeploymentView: View {
                 : "Check the revision and artifact before confirming deployment."
         }
         if let guidance = reasonGuidance(deployment.reason) { return guidance }
-        if healthHold(deployment) { return "Check the active worker, then refresh status before continuing." }
+        if let guidance = diagnosticsGuidance(deployment) { return guidance }
         if deployment.status == "verified" { return "Deployment verified. No further action is needed." }
         return "No local action is currently allowed. Reconcile status after resolving the recorded reason."
     }
@@ -453,6 +463,21 @@ struct LocalDeploymentView: View {
 
     static func healthNeedsAttention(_ health: String?) -> Bool {
         normalized(health ?? "") == "unhealthy"
+    }
+
+    static func diagnosticsGuidance(_ deployment: NornLocalDeployment) -> String? {
+        guard let diagnostics = deployment.diagnostics else { return nil }
+        if healthHold(deployment) {
+            return normalized(diagnostics.health) == "unhealthy"
+                ? "Check the active worker: it is unhealthy. Then refresh status before deploying."
+                : "Active worker health must be Healthy or Idle. Resolve diagnostics, then refresh status before deploying."
+        }
+        if repairHold(deployment) {
+            return normalized(diagnostics.repair) == "paused"
+                ? "Automatic repair is paused. Review the last attempt and resolve the repair failure before deploying."
+                : "Repair status is unknown. Check the executor and refresh status before deploying."
+        }
+        return nil
     }
 
     static func repairLabel(_ repair: String) -> String {
