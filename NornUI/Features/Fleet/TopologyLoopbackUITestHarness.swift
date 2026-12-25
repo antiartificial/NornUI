@@ -22,6 +22,15 @@ struct TopologyLoopbackUITestHarness: View {
             Text("Fixture process: \(ProcessInfo.processInfo.processIdentifier)").accessibilityIdentifier("topology.fixture.pid")
             if let client, let operation, let origin = env["NORN_UI_TOPOLOGY_ORIGIN"],
                let profileID = UUID(uuidString: env["NORN_UI_TOPOLOGY_PROFILE"] ?? "") {
+                FleetLifecycleReader(
+                    profileID: profileID,
+                    authority: origin,
+                    canRequest: false,
+                    issueContext: { nil },
+                    request: { _, _, _, _ in throw NornClientError.invalidResponse },
+                    load: { id in try await client.fleetLifecycleOperation(id: id) }
+                )
+                .accessibilityIdentifier("topology.lifecycle.reader")
                 FleetTopologyWorkspace(profileID: profileID, authority: origin, operation: operation, disabled: false,
                     canReadDiagnostic: true, canReadRequest: true, canRequest: true,
                     issueContext: { .loopbackUITest(profileID: profileID) },

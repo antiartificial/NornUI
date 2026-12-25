@@ -46,6 +46,16 @@ final class NornUIUITests: XCTestCase {
         app.launchEnvironment["NORN_UI_TOPOLOGY_OPERATION"] = operation
         app.launchEnvironment["NORN_UI_TOPOLOGY_PROFILE"] = profile
         app.launch(); app.activate()
+        let field = app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "Operation ID")).firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 15))
+        field.click()
+        field.typeText(operation)
+        app.buttons["Open"].click()
+        let lifecycleRecord = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Request record phase: requested")
+        ).firstMatch
+        XCTAssertTrue(lifecycleRecord.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["Request execution"].exists)
         let pool = app.textFields["topology.request.pool"]
         XCTAssertTrue(pool.waitForExistence(timeout: 15))
         pool.click(); pool.typeText("app")
@@ -70,6 +80,16 @@ final class NornUIUITests: XCTestCase {
         XCTAssertEqual(kill(pid, SIGKILL), 0)
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
         app.launch(); app.activate()
+        XCTAssertTrue(lifecycleRecord.waitForExistence(timeout: 15), "The rendered lifecycle reader should reopen the retained operation")
+        XCTAssertEqual(field.value as? String, operation)
+        let reopen = app.buttons["Open"]
+        XCTAssertTrue(reopen.waitForExistence(timeout: 5))
+        XCTAssertTrue(reopen.isEnabled)
+        reopen.click()
+        XCTAssertTrue(app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Last read from the authority:")
+        ).firstMatch.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["Request execution"].exists)
         let retained = app.staticTexts["topology.request.retained"]
         XCTAssertTrue(retained.waitForExistence(timeout: 15))
         XCTAssertTrue(retained.label.contains(draftID), retained.label)
