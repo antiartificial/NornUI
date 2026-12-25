@@ -3,6 +3,120 @@ import XCTest
 
 @MainActor
 final class NornAppModelTests: XCTestCase {
+    func testTopologyDraftRequiresReaderScopeAndExactAdvertisedRoute() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "reader", scopes: ["api:read"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.features.append("fleet-lifecycle-topology-draft-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}"
+        model.snapshot.capabilities.features.append("fleet-lifecycle-topology-draft-request-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}"
+        XCTAssertTrue(model.fleetTopologyRequestSupported)
+        XCTAssertFalse(model.canRequestFleetTopologyDraft)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] = "/wrong"
+        XCTAssertFalse(model.fleetTopologyRequestSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}"
+        model.snapshot.capabilities.features.append("fleet-lifecycle-topology-draft-diagnostic-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic"
+        XCTAssertTrue(model.fleetTopologyDiagnosticSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] = "/wrong"
+        XCTAssertFalse(model.fleetTopologyDiagnosticSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic"
+        XCTAssertTrue(model.fleetTopologyDraftSupported)
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        model.snapshot.capabilities.features.append("fleet-lifecycle-draft-revision-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevision"] = "/wrong"
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevision"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-report"
+        XCTAssertTrue(model.fleetDraftRevisionSupported)
+        model.snapshot.capabilities.features.append("fleet-lifecycle-draft-revision-poll-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionPoll"] = "/wrong"
+        XCTAssertFalse(model.fleetDraftRevisionPollSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionPoll"] = "/api/v1/fleet/lifecycle/draft-revision-controller/poll"
+        XCTAssertTrue(model.fleetDraftRevisionPollSupported)
+        model.snapshot.capabilities.features.append("fleet-lifecycle-draft-revision-request-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionRequest"] = "/wrong"
+        XCTAssertFalse(model.fleetDraftRevisionRequestSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-request"
+        XCTAssertTrue(model.fleetDraftRevisionRequestSupported)
+        XCTAssertFalse(model.canRequestFleetDraftRevision)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] = "/wrong"
+        XCTAssertFalse(model.fleetTopologyDraftSupported)
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        XCTAssertFalse(model.fleetDraftRevisionRequestSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}"
+        model.snapshot.capabilities.auth.principal?.scopes = ["platform:operate"]
+        XCTAssertFalse(model.fleetDraftRevisionPollSupported)
+        XCTAssertFalse(model.fleetTopologyDraftSupported)
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        XCTAssertFalse(model.fleetTopologyDiagnosticSupported)
+    }
+    func testLifecycleControlsRequireExactAdvertisedRoutes() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "operator", scopes: ["api:read", "platform:operate"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.features += ["fleet-lifecycle-request-v1", "fleet-external-removal-stage-requests-v1", "fleet-lifecycle-execution-request-v1"]
+        model.snapshot.capabilities.endpoints["fleetLifecycleRequest"] = "/api/v1/fleet/lifecycle/requests"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalStageRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}"
+        model.snapshot.capabilities.endpoints["fleetLifecycleExecutionRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request"
+        XCTAssertTrue(model.canRequestFleetLifecycle)
+        XCTAssertTrue(model.canRequestExternalRemovalStages)
+        XCTAssertTrue(model.canRequestLifecycleExecution)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalStageRequests"] = "/wrong"
+        XCTAssertFalse(model.canRequestExternalRemovalStages)
+        XCTAssertTrue(model.canRequestLifecycleExecution)
+        model.snapshot.capabilities.endpoints["fleetLifecycleExecutionRequest"] = "/wrong"
+        XCTAssertFalse(model.canRequestLifecycleExecution)
+        model.snapshot.capabilities.endpoints["fleetLifecycleRequest"] = "/wrong"
+        XCTAssertFalse(model.canRequestFleetLifecycle)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalStageRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}"
+        XCTAssertFalse(model.canRequestExternalRemovalStages)
+    }
+
+    func testMarkerCapabilityRequiresExactRoutesAndOperatorScope() async {
+        let suite = #function
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "operator", scopes: ["api:read", "platform:operate"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.features += ["fleet-external-removal-marker-request-v1", "fleet-external-removal-marker-review-v1"]
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReview"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review"
+        XCTAssertTrue(model.fleetMarkerSupported)
+        XCTAssertTrue(model.canRequestFleetMarker)
+        XCTAssertFalse(model.fleetMarkerChallengeSupported)
+        XCTAssertFalse(model.fleetMarkerReviewSelectionSupported)
+        model.snapshot.capabilities.features += ["fleet-external-removal-marker-challenge-v1", "fleet-external-removal-marker-approval-observation-v1"]
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerChallenge"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReviewSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-selection"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerApprovalObservation"] = "/wrong"
+        XCTAssertTrue(model.fleetMarkerChallengeSupported)
+        XCTAssertFalse(model.fleetMarkerReviewSelectionSupported)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerApprovalObservation"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation"
+        XCTAssertTrue(model.fleetMarkerReviewSelectionSupported)
+        model.snapshot.capabilities.auth.principal?.scopes = ["api:read"]
+        XCTAssertTrue(model.fleetMarkerSupported)
+        XCTAssertFalse(model.canRequestFleetMarker)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReview"] = "/wrong"
+        XCTAssertFalse(model.fleetMarkerSupported)
+        XCTAssertFalse(model.fleetMarkerChallengeSupported)
+        XCTAssertFalse(model.fleetMarkerReviewSelectionSupported)
+        XCTAssertFalse(model.canRequestFleetMarker)
+    }
     private func releaseQualification(id: String, app: String) -> NornReleaseQualification {
         NornReleaseQualification(
             schemaVersion: "norn.release-qualification/v2",
