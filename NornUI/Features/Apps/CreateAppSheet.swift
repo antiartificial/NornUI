@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -405,20 +406,35 @@ struct CreateAppSheet: View {
 
     @ViewBuilder
     private func rehearsalDetails(_ review: NornLaunchReview) -> some View {
-        Label("Local simulation only. This result does not describe a real rollout or deployment.", systemImage: "desktopcomputer")
+        Label("Recorded simulation results", systemImage: "clock.arrow.circlepath")
             .foregroundStyle(.secondary)
-
 
         if let rehearsal {
             LabeledContent("Rehearsal status", value: rehearsal.status.rawValue.capitalized.replacingOccurrences(of: "-", with: " "))
             LabeledContent("Mode", value: rehearsal.mode.rawValue)
-            LabeledContent("Revision", value: rehearsal.revision).textSelection(.enabled)
-            LabeledContent("Active revision", value: rehearsal.activeRevision.isEmpty ? "No verified revision" : rehearsal.activeRevision).textSelection(.enabled)
+            LabeledContent("Requested revision", value: rehearsal.revision).textSelection(.enabled)
+            LabeledContent("Observed active revision", value: rehearsal.activeRevision.isEmpty ? "Not observed" : rehearsal.activeRevision).textSelection(.enabled)
             LabeledContent("Verification", value: rehearsal.verification.status)
-            LabeledContent("Updated", value: rehearsal.updatedAt)
+            LabeledContent("Recorded at", value: rehearsal.updatedAt)
 
-            if !rehearsal.observations.isEmpty {
-                DisclosureGroup("Observation timeline") {
+            Text(Self.rehearsalNextAction(
+                mode: rehearsal.mode,
+                status: rehearsal.status,
+                hasCheckpoints: !rehearsal.observations.isEmpty
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            Button("Copy Safe Diagnostic") { copySafeDiagnostic(rehearsal) }
+                .help("Copies validated identifiers, status, and recorded time only")
+
+            if rehearsal.observations.isEmpty {
+                Label("No observations were recorded for this simulation.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else {
+                Label("These observations came from the local simulation.", systemImage: "clock")
+                    .foregroundStyle(.secondary)
+                DisclosureGroup("Checkpoint history") {
                     ForEach(rehearsal.observations) { observation in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(observation.name)
@@ -449,9 +465,98 @@ struct CreateAppSheet: View {
                 }
             }
         } else {
-            Text("No local simulation result has been loaded. Refresh to retrieve the latest rehearsal.")
+            Text("No simulation result is available. Refresh to check for a saved result.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private func copySafeDiagnostic(_ rehearsal: NornLaunchRehearsal) {
+        let diagnostic = Self.safeDiagnostic(
+            reviewID: rehearsal.reviewId,
+            operationID: rehearsal.operationId,
+            requestedRevision: rehearsal.revision,
+            activeRevision: rehearsal.activeRevision,
+            mode: rehearsal.mode,
+            status: rehearsal.status,
+            recordedAt: rehearsal.updatedAt
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(diagnostic, forType: .string)
+    }
+
+    static func rehearsalNextAction(
+        mode: NornLaunchRehearsal.Mode,
+        status: NornLaunchRehearsal.Status,
+        hasCheckpoints: Bool
+    ) -> String {
+        if mode == .failedCanary {
+            return "The previous revision is active in the simulation. Check the worker and fix the failed canary before retrying."
+        }
+        if status == .interrupted || mode == .interrupted {
+            return "Reconnect and refresh once. Resume this review if the interruption persists."
+        }
+        if !hasCheckpoints {
+            return "Refresh to check for a saved result. If it is missing, do not infer success from the receipt."
+        }
+        if status == .rolledBack {
+            return "Before retrying, inspect the failed checkpoint and confirm the restored revision."
+        }
+        if status == .verified {
+            return "The simulation passed. After deployment, verify live health separately."
+        }
+        return "Resolve the blocked check before retrying."
+    }
+
+    static func safeDiagnostic(
+        reviewID: String,
+        operationID: String,
+        requestedRevision: String,
+        activeRevision: String,
+        mode: NornLaunchRehearsal.Mode,
+        status: NornLaunchRehearsal.Status,
+        recordedAt: String
+    ) -> String {
+        let active = activeRevision.isEmpty ? "not-observed" : validatedRevision(activeRevision)
+        return [
+            "Norn local rehearsal diagnostic",
+            "evidence=api-rehearsal-history",
+            "checkpoint_scope=local-simulation",
+            "live_health=not-observed",
+            "review_id=\(validatedIdentifier(reviewID))",
+            "operation_id=\(validatedIdentifier(operationID))",
+            "requested_revision=\(validatedRevision(requestedRevision))",
+            "observed_active_revision=\(active)",
+            "status=\(status.rawValue)",
+            "mode=\(mode.rawValue)",
+            "recorded_at=\(validatedTimestamp(recordedAt))",
+        ].joined(separator: "\n")
+    }
+
+    private static func validatedIdentifier(_ value: String) -> String {
+        guard (1 ... 128).contains(value.count),
+              value.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-").contains($0) }) else {
+            return "unavailable"
+        }
+        return value
+    }
+
+    private static func validatedRevision(_ value: String) -> String {
+        guard (7 ... 64).contains(value.count),
+              value.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }) else {
+            return "unavailable"
+        }
+        return value
+    }
+
+    private static func validatedTimestamp(_ value: String) -> String {
+        guard (10 ... 40).contains(value.count),
+              value.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789-:TtZz.+").contains($0) }) else {
+            return "unavailable"
+        }
+        let parser = ISO8601DateFormatter()
+        if parser.date(from: value) != nil { return value }
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return parser.date(from: value) == nil ? "unavailable" : value
     }
 
     private func workloadSelectionBinding(_ name: String) -> Binding<Bool> {

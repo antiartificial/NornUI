@@ -1,5 +1,39 @@
 import SwiftUI
 
+enum LaunchAttention: String, Equatable {
+    case pendingApproval
+    case interrupted
+    case blocked
+    case rolledBack
+    case unavailable
+
+    init?(review: NornLaunchSummary) {
+        if review.status.lowercased() == "pending" {
+            self = .pendingApproval
+            return
+        }
+
+        switch review.rehearsalStatus?.lowercased() {
+        case "interrupted": self = .interrupted
+        case "blocked": self = .blocked
+        case "rolled-back": self = .rolledBack
+        default:
+            guard review.status.lowercased() == "unavailable" else { return nil }
+            self = .unavailable
+        }
+    }
+
+    var nextAction: String {
+        switch self {
+        case .pendingApproval: "Await reviewer approval."
+        case .interrupted: "Check saved events, then retry the local simulation."
+        case .blocked: "Resolve the blocking finding, then rehearse again."
+        case .rolledBack: "Inspect the failed check before another simulation."
+        case .unavailable: "Refresh or reopen the review to load rehearsal details."
+        }
+    }
+}
+
 struct LaunchHistoryView: View {
     let reviews: [NornLaunchSummary]
     let inbox: [NornLaunchSummary]
@@ -26,19 +60,27 @@ struct LaunchHistoryView: View {
 
     @State private var collection: Collection = .history
     @State private var scope: Scope = .all
+    @State private var needsAttentionOnly = false
     @State private var isExpanded = true
 
     private var isInbox: Bool { collection == .inbox && canReviewInbox }
     private var source: [NornLaunchSummary] { isInbox ? inbox : reviews }
     private var filteredReviews: [NornLaunchSummary] {
-        guard scope == .selected, let selectedAppName else { return source }
-        return source.filter { $0.app == selectedAppName }
+        source.filter { review in
+            (scope != .selected || selectedAppName == nil || review.app == selectedAppName)
+                && (!needsAttentionOnly || LaunchAttention(review: review) != nil)
+        }
     }
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 controls
+
+                Label("Saved API simulation history and past observations — not live health.", systemImage: "clock.arrow.circlepath")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")
@@ -92,7 +134,7 @@ struct LaunchHistoryView: View {
 
     @ViewBuilder
     private var controls: some View {
-        HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             if canReviewInbox {
                 Picker("Review collection", selection: $collection) {
                     ForEach(Collection.allCases) { Text($0.rawValue).tag($0) }
@@ -102,23 +144,31 @@ struct LaunchHistoryView: View {
                 .accessibilityIdentifier("launch-reviews.collection")
             }
 
-            Picker("App filter", selection: $scope) {
-                Text(Scope.all.rawValue).tag(Scope.all)
-                if selectedAppName != nil { Text(Scope.selected.rawValue).tag(Scope.selected) }
-            }
-            .labelsHidden()
-            .frame(maxWidth: 150)
-            .accessibilityIdentifier("launch-reviews.scope")
+            HStack(spacing: 6) {
+                Picker("App filter", selection: $scope) {
+                    Text(Scope.all.rawValue).tag(Scope.all)
+                    if selectedAppName != nil { Text(Scope.selected.rawValue).tag(Scope.selected) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .accessibilityIdentifier("launch-reviews.scope")
 
-            Spacer()
-            Button("Refresh", systemImage: "arrow.clockwise", action: onRefresh)
-                .labelStyle(.iconOnly)
-                .disabled(isRefreshing)
-                .help("Refresh launch reviews")
+                Toggle("Needs attention", isOn: $needsAttentionOnly)
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("launch-reviews.attention")
+
+                Spacer(minLength: 0)
+                Button("Refresh", systemImage: "arrow.clockwise", action: onRefresh)
+                    .labelStyle(.iconOnly)
+                    .disabled(isRefreshing)
+                    .help("Refresh launch reviews")
+            }
         }
     }
 
     private var emptyMessage: String {
+        if needsAttentionOnly { return "No reviews need attention in this view." }
         if scope == .selected, let selectedAppName {
             return isInbox
                 ? "No pending reviews for \(selectedAppName)."
@@ -145,39 +195,57 @@ private struct LaunchHistoryRow: View {
                     .foregroundStyle(.tertiary)
             }
 
-            HStack(spacing: 8) {
-                Text(review.environment)
-                Text(String(review.revision.prefix(10))).font(.system(.caption, design: .monospaced))
-                if isInbox, let requester = review.requester { Text("From \(requester)") }
-                if let operationID = review.operationId { Text("Operation \(operationID.prefix(10))") }
-                if let updatedAt = review.updatedAt { Text(updatedAt) }
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-
-            if review.rehearsalStatus != nil || review.activeRevision != nil || review.observedAt != nil {
-                HStack(spacing: 7) {
-                    Label("Simulation only", systemImage: "desktopcomputer")
-                    if let rehearsalStatus = review.rehearsalStatus { Text(rehearsalStatus) }
-                    if let activeRevision = review.activeRevision {
-                        Text("Active \(activeRevision.prefix(10))").font(.system(.caption, design: .monospaced))
-                    }
-                    if let observedAt = review.observedAt { Text(observedAt) }
-                }
+            Text(metadata)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let attention = LaunchAttention(review: review) {
+                Label(attention.nextAction, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(revisionComparison)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if review.activeRevision != nil {
+                Label("Local simulation", systemImage: "clock")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .contentShape(Rectangle())
         .padding(.vertical, 7)
     }
 
+    private var metadata: String {
+        var parts = [review.environment]
+        if isInbox, review.requester != nil { parts.append("From requester") }
+        if let updatedAt = review.updatedAt { parts.append("Updated \(updatedAt)") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var revisionComparison: String {
+        var parts = ["Requested \(review.revision.prefix(10))"]
+        parts.append(review.activeRevision.map { "Active \($0.prefix(10))" } ?? "Active unavailable")
+        if let rehearsalStatus = review.rehearsalStatus {
+            parts.append(rehearsalStatus.replacingOccurrences(of: "-", with: " "))
+        }
+        if let observedAt = review.observedAt { parts.append("Observed \(observedAt)") }
+        return parts.joined(separator: " · ")
+    }
+
     private var statusColor: Color {
+        if let attention = LaunchAttention(review: review) {
+            return attention == .pendingApproval ? .orange : .red
+        }
         switch review.status.lowercased() {
         case "approved", "rehearsed": return .green
-        case "pending": return .orange
         case "rejected", "cancelled": return .red
         default: return .secondary
         }
