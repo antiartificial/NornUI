@@ -86,7 +86,7 @@ final class LocalDeploymentViewTests: XCTestCase {
     }
 
     func testInventorySafetyReasonsBlockDeployAndExplainResolution() throws {
-        for reason in ["inventory_clock_skew", "inventory_unavailable", "admission_hold"] {
+        for reason in ["inventory_clock_skew", "inventory_unavailable", "admission_hold", "review_recheck_required"] {
             var grant = makeDeployment(canDeploy: true, canRecover: false)
             grant.reason = reason
 

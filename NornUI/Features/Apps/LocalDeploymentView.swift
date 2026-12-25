@@ -425,7 +425,7 @@ struct LocalDeploymentView: View {
     }
 
     static func deploymentReasonBlocksDeploy(_ reason: String) -> Bool {
-        ["inventory_clock_skew", "inventory_unavailable", "admission_hold"].contains(normalized(reason))
+        ["inventory_clock_skew", "inventory_unavailable", "admission_hold", "review_recheck_required"].contains(normalized(reason))
     }
 
     static func reasonGuidance(_ reason: String) -> String? {
@@ -434,6 +434,8 @@ struct LocalDeploymentView: View {
             return "The guest clock is ahead. Sync the guest clock, then refresh status before deploying."
         case "inventory_unavailable":
             return "Guest inventory is unavailable. Restore inventory access, then refresh status before deploying."
+        case "review_recheck_required":
+            return "The review no longer passes preflight. Refresh the evidence and review the deployment again."
         case "admission_hold":
             return "An admission hold blocks deployment. Resolve the hold, then refresh status."
         default:

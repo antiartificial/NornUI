@@ -1533,6 +1533,24 @@ final class NornClientTests: XCTestCase {
             XCTAssertEqual(state.activeRevision, info["combinedRevision"])
             return
         }
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "paused-verified" {
+            XCTAssertEqual(state.status, "verified")
+            XCTAssertEqual(stateDiagnostics.health, "unhealthy")
+            XCTAssertEqual(state.activeRevision, state.revision)
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertFalse(state.canRecover)
+            return
+        }
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "repair-paused" {
+            XCTAssertEqual(state.status, "ready")
+            XCTAssertEqual(state.activeRevision, info["combinedRevision"])
+            XCTAssertEqual(stateDiagnostics.health, "healthy")
+            XCTAssertEqual(stateDiagnostics.repair, "paused")
+            XCTAssertEqual(stateDiagnostics.alert, "repair-paused")
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertFalse(state.canRecover)
+            return
+        }
         if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "interrupted" {
             XCTAssertEqual(state.status, "attention")
             XCTAssertTrue(state.canRecover)
@@ -1547,7 +1565,11 @@ final class NornClientTests: XCTestCase {
             XCTAssertEqual(state.timeline?.first?.stage, "verified")
             XCTAssertTrue(state.timeline?.contains(where: { $0.reason == "worker_canary_failed" }) == true)
             if ProcessInfo.processInfo.environment["NORN_LAB_INTERRUPTED"] == "1" {
-                XCTAssertTrue(state.timeline?.contains(where: { $0.reason == "interrupted_attempt" }) == true)
+                let startingIDs = state.timeline?.filter { $0.stage == "starting" }.map(\.operationId) ?? []
+                XCTAssertEqual(startingIDs.count, 3)
+                XCTAssertEqual(Set(startingIDs).count, 3)
+                let rolledBackReasons = state.timeline?.filter { $0.stage == "rolled-back" }.map(\.reason) ?? []
+                XCTAssertEqual(rolledBackReasons, ["interrupted_attempt", "worker_canary_failed"])
             }
             XCTAssertEqual(state.status, "verified")
             XCTAssertEqual(state.activeRevision, state.revision)
