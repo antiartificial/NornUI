@@ -82,7 +82,7 @@ struct CreateAppSheet: View {
                         Text(reviewReceipt?.status.rawValue.capitalized ?? (review.isReady ? "Ready for review" : "Needs attention"))
                             .foregroundStyle(.secondary)
                     }
-                    if reviewReceipt?.status != .pending {
+                    if let receipt = reviewReceipt, receipt.status != .pending {
                         Button("Refresh Status") { refreshReviewStatus() }.buttonStyle(.link)
                     }
                 }
@@ -451,7 +451,7 @@ struct CreateAppSheet: View {
                 reviewReceipt = receipt
                 if receipt.status != .rehearsed { rehearsal = nil }
             } else {
-                errorMessage = "The approval status conflicted with this review. Refresh the review before continuing."
+                errorMessage = "Could not confirm the status of this review. Check the connection and try again."
             }
             isWorking = false
         }
@@ -494,7 +494,17 @@ struct CreateAppSheet: View {
                 reviewReceipt = receipt
                 rehearsal = nil
             } else {
-                errorMessage = "The review action conflicted with the current digest or could not be completed. Refresh status before retrying."
+                // The server may have accepted the action before the reply was lost.
+                if let receipt = await onReviewStatus(review.id, context),
+                   receipt.reviewId == review.id, receipt.digest == review.digest,
+                   self.review?.id == review.id, !isReviewStale {
+                    reviewReceipt = receipt
+                    if action == .submit && receipt.status == .approved {
+                        errorMessage = "The dry run is still unconfirmed. Check the connection before retrying."
+                    }
+                } else {
+                    errorMessage = "Could not confirm the action. Check the connection and retry on this same review."
+                }
             }
             isWorking = false
         }
