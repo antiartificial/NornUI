@@ -35,6 +35,11 @@ nonisolated struct NornServiceSelection: Equatable, Sendable {
 nonisolated struct NornMutationContext: Hashable, Sendable {
     let profileID: UUID?
     fileprivate let connectionGeneration: UInt64
+    #if DEBUG
+    static func loopbackUITest(profileID: UUID) -> NornMutationContext {
+        NornMutationContext(profileID: profileID, connectionGeneration: 0)
+    }
+    #endif
 }
 
 nonisolated private enum NornRefreshValue<Value: Sendable>: Sendable {
@@ -1296,6 +1301,585 @@ final class NornAppModel {
         } else {
             stopFleetPolling()
         }
+    }
+
+    func fleetLifecycleControllerPoll() async throws -> NornFleetControllerPoll {
+        guard let client, connectionState == .online,
+              snapshot.capabilities.features.contains("fleet-lifecycle-controller-poll-v1"),
+              snapshot.capabilities.endpoints["fleetLifecycleControllerPoll"] == "/api/v1/fleet/lifecycle/execution-controller/poll"
+        else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetLifecycleControllerPoll()
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return result
+    }
+
+    var fleetMarkerSupported: Bool {
+        snapshot.capabilities.features.contains("fleet-external-removal-marker-request-v1") &&
+        snapshot.capabilities.features.contains("fleet-external-removal-marker-review-v1") &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalMarkerRequests"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests" &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReview"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review"
+    }
+
+    var canRequestFleetMarker: Bool {
+        fleetMarkerSupported && canPerformOperations && isServerAuthenticated && hasScope("platform:operate")
+    }
+
+    var fleetMarkerChallengeSupported: Bool {
+        fleetMarkerSupported && snapshot.capabilities.features.contains("fleet-external-removal-marker-challenge-v1") &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalMarkerChallenge"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge"
+    }
+
+    var fleetMarkerReviewSelectionSupported: Bool {
+        fleetMarkerChallengeSupported && snapshot.capabilities.features.contains("fleet-external-removal-marker-approval-observation-v1") &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReviewSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-selection" &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalMarkerApprovalObservation"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation"
+    }
+
+    func fleetMarkerChallenge(review: NornFleetMarkerReview) async throws -> NornFleetMarkerChallenge {
+        guard let client, connectionState == .online, fleetMarkerChallengeSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let value = try await client.fleetMarkerChallenge(review: review, create: false)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return value
+    }
+
+    func requestFleetMarkerChallenge(review: NornFleetMarkerReview, authority: String, context: NornMutationContext) async throws -> NornFleetMarkerChallenge {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority, fleetMarkerChallengeSupported,
+              isValidMutationContext(context, permits: canRequestFleetMarker) else { throw NornClientError.invalidResponse }
+        let value = try await client.fleetMarkerChallenge(review: review, create: true)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return value
+    }
+
+    func fleetMarkerSelection(challenge: NornFleetMarkerChallenge) async throws -> NornFleetMarkerReviewSelection {
+        guard let client, connectionState == .online, fleetMarkerReviewSelectionSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let value = try await client.fleetMarkerSelection(challenge: challenge)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return value
+    }
+
+    func selectFleetMarkerReview(challenge: NornFleetMarkerChallenge, run: UInt64, replaces: UInt64, authority: String, context: NornMutationContext) async throws -> NornFleetMarkerReviewSelection {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority, fleetMarkerReviewSelectionSupported,
+              isValidMutationContext(context, permits: canRequestFleetMarker) else { throw NornClientError.invalidResponse }
+        let value = try await client.selectFleetMarkerReview(challenge: challenge, run: run, replaces: replaces)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return value
+    }
+
+    func fleetMarkerApproval(challenge: NornFleetMarkerChallenge, selection: NornFleetMarkerReviewSelection) async throws -> NornFleetMarkerApprovalObservation {
+        guard let client, connectionState == .online, fleetMarkerReviewSelectionSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let value = try await client.fleetMarkerApproval(challenge: challenge, selection: selection)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return value
+    }
+
+    func fleetMarkerRequest(operation: String, candidate: String) async throws -> NornFleetMarkerRequest {
+        guard let client, connectionState == .online, fleetMarkerSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetMarkerRequest(operation: operation, candidate: candidate)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return result
+    }
+
+    func fleetMarkerReview(request: NornFleetMarkerRequest) async throws -> NornFleetMarkerReview {
+        guard let client, connectionState == .online, fleetMarkerSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetMarkerReview(request: request)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return result
+    }
+
+    func requestFleetMarker(operation: String, candidate: String, authority: String, context: NornMutationContext) async throws -> NornFleetMarkerRequest {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestFleetMarker) else { throw NornClientError.invalidResponse }
+        let result = try await client.requestFleetMarker(operation: operation, candidate: candidate)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    var fleetLifecycleDirectorySupported: Bool {
+        fleetLifecycleReadSupported && lifecycleDirectoryPermission &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-directory-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleDirectory"] == "/api/v1/fleet/lifecycle/operations"
+    }
+
+    func fleetLifecycleDirectory(cursor: String) async throws -> NornFleetLifecycleDirectory {
+        guard let client, connectionState == .online, fleetLifecycleDirectorySupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration
+        let profile = selectedProfileID
+        let page = try await client.fleetLifecycleDirectory(cursor: cursor)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return page
+    }
+
+    private var localReviewAuthority: Bool {
+        snapshot.capabilities.mode == "local-review" && snapshot.capabilities.authority == "fleet-only"
+    }
+
+    private var containedLocalPlanningOperator: Bool {
+        guard localReviewAuthority,
+              lifecycleScope("api:read"), lifecycleScope("platform:operate"),
+              let subject = snapshot.capabilities.authenticatedPrincipal?.subject?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !subject.isEmpty else { return false }
+        let features = snapshot.capabilities.features
+        let endpoints = snapshot.capabilities.endpoints
+        return features.contains("fleet-lifecycle-contained-planning-v1") &&
+            features.contains("fleet-lifecycle-plan-selection-v1") &&
+            endpoints["fleetLifecyclePlanSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection" &&
+            features.contains("fleet-lifecycle-plan-verification-v1") &&
+            endpoints["fleetLifecyclePlanVerification"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification" &&
+            features.contains("fleet-lifecycle-approval-challenge-v1") &&
+            endpoints["fleetLifecycleApprovalChallenge"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge"
+    }
+
+    private func lifecycleScope(_ name: String) -> Bool {
+        isServerAuthenticated && snapshot.capabilities.auth.scopes.contains(name) && hasExplicitScope(name)
+    }
+
+    private var lifecycleReader: Bool {
+        if snapshot.capabilities.mode == "local-review" {
+            return localReviewAuthority && lifecycleScope("api:read")
+        }
+        if snapshot.capabilities.isFleetAuthorityOnly && snapshot.capabilities.mode != "normal-fleet" { return false }
+        return lifecycleScope("api:read") || lifecycleScope("admin")
+    }
+
+    private var lifecycleDirectoryPermission: Bool {
+        lifecycleReader && (!localReviewAuthority || lifecycleScope("platform:operate"))
+    }
+
+    var fleetTargetDirectorySupported: Bool {
+        lifecycleDirectoryPermission &&
+        snapshot.capabilities.features.contains("fleet-target-directory-v1") &&
+        snapshot.capabilities.endpoints["fleetTargetDirectory"] == "/api/v1/fleet/targets"
+    }
+
+    func fleetTargetDirectory(cursor: String) async throws -> NornFleetTargetDirectory {
+        guard let client, connectionState == .online, fleetTargetDirectorySupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let page = try await client.fleetTargetDirectory(cursor: cursor)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return page
+    }
+
+    func fleetRegisteredTarget(id: String) async throws -> NornFleetRegisteredTarget {
+        guard let client, connectionState == .online, fleetTargetDirectorySupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let target = try await client.fleetRegisteredTarget(id: id)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return target
+    }
+
+    var fleetLifecycleReadSupported: Bool {
+        lifecycleReader &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-read-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleOperation"] == "/api/v1/fleet/lifecycle/operations/{operationID}"
+    }
+
+    func fleetLifecycleOperation(id: String) async throws -> NornFleetLifecycleRecord {
+        guard let client, connectionState == .online, fleetLifecycleReadSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration
+        let profile = selectedProfileID
+        let record = try await client.fleetLifecycleOperation(id: id)
+        guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
+        return record
+    }
+
+    var containedLifecycleBotRequestSupported: Bool {
+        localReviewAuthority && fleetLifecycleReadSupported && lifecycleScope("platform:operate") &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-contained-bot-request-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleContainedBotRequest"] == "/api/v1/fleet/lifecycle/contained/operations/{operationID}/bot-request"
+    }
+
+    func containedLifecycleBotRequest(operation: NornFleetLifecycleRecord) async throws -> NornContainedBotRequest {
+        guard let client, connectionState == .online, containedLifecycleBotRequestSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let request = try await client.containedLifecycleBotRequest(operation: operation)
+        guard isCurrentConnection(generation: generation, profileID: profile), containedLifecycleBotRequestSupported else { throw CancellationError() }
+        return request
+    }
+
+    var containedLifecycleStartHistorySupported: Bool {
+        localReviewAuthority && fleetLifecycleReadSupported && lifecycleScope("platform:operate") &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-contained-start-history-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleContainedStartHistory"] == "/api/v1/fleet/lifecycle/contained/operations/{operationID}/start-history"
+    }
+
+    func containedLifecycleStartHistory(operation: NornFleetLifecycleRecord) async throws -> NornContainedStartHistory {
+        guard let client, connectionState == .online, containedLifecycleStartHistorySupported,
+              NornClient.isApprovedContainedOperation(operation) else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let history = try await client.containedLifecycleStartHistory(operation: operation)
+        guard isCurrentConnection(generation: generation, profileID: profile),
+              containedLifecycleStartHistorySupported,
+              NornClient.isApprovedContainedOperation(operation), history.matches(operation: operation) else {
+            throw CancellationError()
+        }
+        return history
+    }
+
+    var fleetTopologyDirectorySupported: Bool {
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-directory-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDirectory"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests"
+    }
+    func fleetTopologyDirectory(operation: NornFleetLifecycleRecord, cursor: String) async throws -> NornFleetTopologyDirectory {
+        guard let client, connectionState == .online, fleetTopologyDirectorySupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetTopologyDirectory(operation: operation, cursor: cursor)
+        guard isCurrentConnection(generation: generation, profileID: profile), fleetTopologyDirectorySupported else { throw CancellationError() }
+        return result
+    }
+
+    var fleetTopologyRequestSupported: Bool {
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-request-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}"
+    }
+    var canRequestFleetTopologyDraft: Bool { fleetTopologyRequestSupported && canBindFleetLifecycleRequestActor }
+
+    func fleetTopologyRequest(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyRequest {
+        guard let client, connectionState == .online, fleetTopologyRequestSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetTopologyRequest(operation: operation, draftID: draftID)
+        guard isCurrentConnection(generation: generation, profileID: profile), fleetTopologyRequestSupported else { throw CancellationError() }
+        return result
+    }
+    func requestFleetTopologyDraft(operation: NornFleetLifecycleRecord, draftID: String, change: NornFleetTopologyRequestChange, actor: String, authority: String, context: NornMutationContext) async throws -> NornFleetTopologyRequest {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestFleetTopologyDraft) else { throw NornClientError.invalidResponse }
+        let result = try await client.requestFleetTopologyDraft(operation: operation, draftID: draftID, change: change, actorBinding: actor)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID), canRequestFleetTopologyDraft else { throw CancellationError() }
+        return result
+    }
+
+    var fleetTopologyDiagnosticSupported: Bool {
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-diagnostic-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic"
+    }
+
+    func fleetTopologyDiagnostic(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyDiagnostic {
+        guard let client, connectionState == .online, fleetTopologyDiagnosticSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetTopologyDiagnostic(operation: operation, draftID: draftID)
+        guard isCurrentConnection(generation: generation, profileID: profile), fleetTopologyDiagnosticSupported else { throw CancellationError() }
+        return result
+    }
+
+    var fleetTopologyDraftSupported: Bool {
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}"
+    }
+
+    func fleetTopologyDraft(operation: NornFleetLifecycleRecord, draftID: String) async throws -> NornFleetTopologyDraft {
+        guard let client, connectionState == .online, fleetTopologyDraftSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetTopologyDraft(operation: operation, draftID: draftID)
+        guard isCurrentConnection(generation: generation, profileID: profile), fleetTopologyDraftSupported else { throw CancellationError() }
+        return result
+    }
+
+    var fleetDraftRevisionSupported: Bool {
+        fleetTopologyDraftSupported && snapshot.capabilities.features.contains("fleet-lifecycle-draft-revision-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleDraftRevision"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-report"
+    }
+
+    func fleetDraftRevision(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String) async throws -> NornFleetDraftRevision {
+        guard let client, connectionState == .online, fleetDraftRevisionSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetDraftRevision(operation: operation, draft: draft, successorID: successorID)
+        guard isCurrentConnection(generation: generation, profileID: profile), fleetDraftRevisionSupported else { throw CancellationError() }
+        return result
+    }
+
+    var fleetDraftRevisionPollSupported: Bool {
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-draft-revision-poll-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionPoll"] == "/api/v1/fleet/lifecycle/draft-revision-controller/poll"
+    }
+    func fleetDraftRevisionPoll() async throws -> NornFleetDraftRevisionPoll {
+        guard let client, connectionState == .online, fleetDraftRevisionPollSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetDraftRevisionPoll()
+        guard isCurrentConnection(generation: generation, profileID: profile), fleetDraftRevisionPollSupported else { throw CancellationError() }
+        return result
+    }
+
+    var fleetDraftRevisionRequestSupported: Bool {
+        fleetTopologyDraftSupported && snapshot.capabilities.features.contains("fleet-lifecycle-draft-revision-request-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionRequest"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-request"
+    }
+    var canRequestFleetDraftRevision: Bool { fleetDraftRevisionRequestSupported && canBindFleetLifecycleRequestActor }
+
+    func fleetDraftRevisionRequest(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String) async throws -> NornFleetDraftRevisionRequest {
+        guard let client, connectionState == .online, fleetDraftRevisionRequestSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let result = try await client.fleetDraftRevisionRequest(operation: operation, draft: draft, successorID: successorID)
+        guard isCurrentConnection(generation: generation, profileID: profile), fleetDraftRevisionRequestSupported else { throw CancellationError() }
+        return result
+    }
+    func requestFleetDraftRevision(operation: NornFleetLifecycleRecord, draft: NornFleetTopologyDraft, successorID: String, expectedCommit: String, actor: String, authority: String, context: NornMutationContext) async throws -> NornFleetDraftRevisionRequest {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestFleetDraftRevision) else { throw NornClientError.invalidResponse }
+        let result = try await client.requestFleetDraftRevision(operation: operation, draft: draft, successorID: successorID, expectedCommit: expectedCommit, actorBinding: actor)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID), canRequestFleetDraftRevision else { throw CancellationError() }
+        return result
+    }
+
+    var canRequestFleetLifecycle: Bool {
+        !localReviewAuthority && canPerformOperations && isServerAuthenticated && hasScope("platform:operate") &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-request-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleRequest"] == "/api/v1/fleet/lifecycle/requests"
+    }
+
+    var canBindFleetLifecycleRequestActor: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-request-actor-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleRequestActor"] == "/api/v1/fleet/lifecycle/request-actor"
+    }
+
+    func fleetLifecycleRequestActor(authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRequestActor {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canBindFleetLifecycleRequestActor) else { throw NornClientError.invalidResponse }
+        let actor = try await client.fleetLifecycleRequestActor()
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        guard actor.schemaVersion == "norn.fleet-lifecycle-request-actor/v1", !actor.authorizesApply,
+              NornFleetLifecycleRequestActor.isValidBinding(actor.actorSha256) else { throw NornClientError.invalidResponse }
+        return actor
+    }
+
+    func requestFleetLifecycle(_ request: NornFleetLifecycleRequest, key: String, actorBinding: String? = nil, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestFleetLifecycle),
+              canBindFleetLifecycleRequestActor == (actorBinding != nil) else { throw NornClientError.invalidResponse }
+        let record = try await client.requestFleetLifecycle(request, idempotencyKey: key, actorBinding: actorBinding)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        guard actorBinding == nil || record.requestActorSha256 == actorBinding else { throw NornClientError.invalidResponse }
+        return record
+    }
+
+    var canRequestExternalRemovalStages: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-external-removal-stage-requests-v1") &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalStageRequests"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}"
+    }
+
+    var canRequestExternalRemovalRefreshInputs: Bool {
+        canRequestExternalRemovalStages && snapshot.capabilities.features.contains("fleet-external-removal-refresh-input-stage-v1")
+    }
+
+    var canRegisterLifecycleTarget: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-target-fence-v1") &&
+        snapshot.capabilities.endpoints["fleetTargets"] == "/api/v1/fleet/targets"
+    }
+
+    var canBindTargetRegistrationActor: Bool {
+        canRegisterLifecycleTarget && snapshot.capabilities.features.contains("fleet-target-registration-actor-v1") &&
+        snapshot.capabilities.endpoints["fleetTargetRegistrationActor"] == "/api/v1/fleet/target-registration-actor"
+    }
+
+    func fleetTargetRegistrationActor(authority: String, context: NornMutationContext) async throws -> NornFleetTargetRegistrationActor {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canBindTargetRegistrationActor) else { throw NornClientError.invalidResponse }
+        let actor = try await client.fleetTargetRegistrationActor()
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        guard actor.schemaVersion == "norn.fleet-target-registration-actor/v1", !actor.authorizesApply,
+              NornFleetLifecycleRequestActor.isValidBinding(actor.actorSha256) else { throw NornClientError.invalidResponse }
+        return actor
+    }
+
+    func registerFleetLifecycleTarget(_ request: NornFleetTargetRegistration, key: String, actorBinding: String? = nil, authority: String, context: NornMutationContext) async throws -> NornFleetRegisteredTarget {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRegisterLifecycleTarget),
+              canBindTargetRegistrationActor == (actorBinding != nil) else { throw NornClientError.invalidResponse }
+        let target = try await client.registerFleetLifecycleTarget(request, idempotencyKey: key, actorBinding: actorBinding)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return target
+    }
+
+    var canSelectLifecycleApprovalReview:Bool {
+        !localReviewAuthority && canPrepareLifecycleApprovalChallenge && snapshot.capabilities.features.contains("fleet-lifecycle-approval-review-v1") && snapshot.capabilities.endpoints["fleetLifecycleApprovalReviewSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-review-selection"
+    }
+    func selectLifecycleApprovalReview(operationID:String,challenge:String,runID:UInt64,replacesID:UInt64,authority:String,context:NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection {
+        guard let client,selectedProfile?.baseURL.standardized.absoluteString==authority,isValidMutationContext(context,permits:canSelectLifecycleApprovalReview) else {throw NornClientError.invalidResponse}
+        let value=try await client.selectLifecycleApprovalReview(operationID:operationID,challenge:challenge,runID:runID,replacesID:replacesID)
+        guard isCurrentConnection(generation:context.connectionGeneration,profileID:context.profileID) else {throw CancellationError()};return value
+    }
+
+    var canPrepareLifecycleApprovalChallenge: Bool {
+        containedLocalPlanningOperator ||
+            (canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-approval-challenge-v1") && snapshot.capabilities.endpoints["fleetLifecycleApprovalChallenge"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge")
+    }
+    func requestLifecycleApprovalChallenge(operationID: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalChallenge {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canPrepareLifecycleApprovalChallenge) else { throw NornClientError.invalidResponse }
+        let value = try await client.requestLifecycleApprovalChallenge(operationID:operationID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID),
+              canPrepareLifecycleApprovalChallenge else { throw CancellationError() }
+        return value
+    }
+
+    var canRequestExternalRemovalInterruptionInspection: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-external-removal-interruption-inspection-v1") &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalInterruptionInspection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-inspection"
+    }
+    func requestExternalRemovalInterruptionInspection(operationID: String, attemptID: String, replacesID: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestExternalRemovalInterruptionInspection) else { throw NornClientError.invalidResponse }
+        let value = try await client.requestExternalRemovalInterruptionInspection(operationID: operationID, attemptID: attemptID, replacesID: replacesID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return value
+    }
+
+    var canRequestLifecycleInterruptionInspection: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-interruption-inspection-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleInterruptionInspection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/interruption-inspection"
+    }
+    func requestLifecycleInterruptionInspection(operationID: String, attemptID: String, replacesID: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestLifecycleInterruptionInspection) else { throw NornClientError.invalidResponse }
+        let value = try await client.requestLifecycleInterruptionInspection(operationID: operationID, attemptID: attemptID, replacesID: replacesID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return value
+    }
+
+    var canRequestExternalRemovalInspection: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-external-removal-inspection-v1") && snapshot.capabilities.endpoints["fleetExternalRemovalInspection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-inspection"
+    }
+    func requestExternalRemovalInspection(operationID: String, attemptID: String, replacesID: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestExternalRemovalInspection) else { throw NornClientError.invalidResponse }
+        let value = try await client.requestExternalRemovalInspection(operationID: operationID, attemptID: attemptID, replacesID: replacesID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return value
+    }
+
+    var canSelectLifecyclePlan: Bool {
+        containedLocalPlanningOperator ||
+            (canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-plan-selection-v1") &&
+             snapshot.capabilities.endpoints["fleetLifecyclePlanSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection")
+    }
+
+    var canRequestLifecycleExecution: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-execution-request-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleExecutionRequest"] == "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request"
+    }
+    var canWithdrawLifecycleExecution: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-execution-withdrawal-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleExecutionWithdrawal"] == "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request/withdraw"
+    }
+
+    var canRetireLifecycleClaim: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-execution-claim-retirement-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleExecutionClaimRetirement"] == "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request/retire-claim"
+    }
+
+    func retireLifecycleExecutionClaim(operation: NornFleetLifecycleRecord, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRetireLifecycleClaim) else { throw NornClientError.invalidResponse }
+        let result = try await client.retireLifecycleExecutionClaim(operation: operation)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    func withdrawLifecycleExecution(operation: NornFleetLifecycleRecord, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canWithdrawLifecycleExecution) else { throw NornClientError.invalidResponse }
+        let result = try await client.withdrawLifecycleExecution(operation: operation)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    var canRequestExternalRemovalExecution: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-external-removal-execution-requests-v1") &&
+        snapshot.capabilities.endpoints["fleetExternalRemovalExecutionRequest"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request"
+    }
+    var canWithdrawExternalRemovalExecution: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-external-removal-execution-withdrawal-v1") && snapshot.capabilities.endpoints["fleetExternalRemovalExecutionWithdrawal"] == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request/withdraw"
+    }
+
+    func withdrawExternalRemovalExecution(operation: NornFleetLifecycleRecord, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionWithdrawal {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canWithdrawExternalRemovalExecution) else { throw NornClientError.invalidResponse }
+        let result = try await client.withdrawExternalRemovalExecution(operation: operation)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    func requestExternalRemovalExecution(operation: NornFleetLifecycleRecord, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionRequest {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestExternalRemovalExecution) else { throw NornClientError.invalidResponse }
+        let result = try await client.requestExternalRemovalExecution(operation: operation)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    func requestLifecycleExecution(operation: NornFleetLifecycleRecord, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestLifecycleExecution) else { throw NornClientError.invalidResponse }
+        let result = try await client.requestLifecycleExecution(operation: operation)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    var canRequestLifecyclePlanLaunch: Bool {
+        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-plan-launch-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecyclePlanLaunch"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-launch"
+    }
+
+    func requestLifecyclePlanLaunch(operationID: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanLaunch {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestLifecyclePlanLaunch) else { throw NornClientError.invalidResponse }
+        let result = try await client.requestLifecyclePlanLaunch(operationID: operationID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    var canRequestLifecyclePlanVerification: Bool {
+        containedLocalPlanningOperator ||
+            (canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-plan-verification-v1") &&
+             snapshot.capabilities.endpoints["fleetLifecyclePlanVerification"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification")
+    }
+
+    var canRetryLifecyclePlanVerification: Bool {
+        !localReviewAuthority && canRequestLifecyclePlanVerification && snapshot.capabilities.features.contains("fleet-lifecycle-plan-verification-retry-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecyclePlanVerificationRetry"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification/retry"
+    }
+
+    func retryLifecyclePlanVerification(operationID: String, runID: UInt64, attemptID: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRetryLifecyclePlanVerification) else { throw NornClientError.invalidResponse }
+        let result = try await client.retryLifecyclePlanVerification(operationID: operationID, runID: runID, attemptID: attemptID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
+    }
+
+    func requestLifecyclePlanVerification(operationID: String, runID: UInt64, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              runID > 0, runID <= 9_007_199_254_740_991,
+              isValidMutationContext(context, permits: canRequestLifecyclePlanVerification) else { throw NornClientError.invalidResponse }
+        let result = try await client.requestLifecyclePlanVerification(operationID: operationID, runID: runID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID),
+              canRequestLifecyclePlanVerification else { throw CancellationError() }
+        return result
+    }
+
+    func selectLifecyclePlan(operationID: String, runID: UInt64, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanSelection {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              runID > 0, runID <= 9_007_199_254_740_991,
+              isValidMutationContext(context, permits: canSelectLifecyclePlan) else { throw NornClientError.invalidResponse }
+        let result = try await client.selectLifecyclePlan(operationID: operationID, runID: runID)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID),
+              canSelectLifecyclePlan else { throw CancellationError() }
+        return result
+    }
+
+    func requestExternalRemovalStage(operationID: String, stage: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.Stage {
+        guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              isValidMutationContext(context, permits: canRequestExternalRemovalStages),
+              stage != "refresh-inputs" || canRequestExternalRemovalRefreshInputs else { throw NornClientError.invalidResponse }
+        let result = try await client.requestExternalRemovalStage(operationID: operationID, stage: stage)
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        return result
     }
 
     func refreshFleet() async {
@@ -2599,6 +3183,11 @@ final class NornAppModel {
         guard canPerformOperations else { return false }
         return snapshot.capabilities.grantedScopes.contains(scope)
             || snapshot.capabilities.grantedScopes.contains("admin")
+    }
+
+    private func hasExplicitScope(_ scope: String) -> Bool {
+        guard canPerformOperations else { return false }
+        return snapshot.capabilities.grantedScopes.contains(scope)
     }
 
     private func mayQueue(_ request: NornMaintenanceRequest) -> Bool {

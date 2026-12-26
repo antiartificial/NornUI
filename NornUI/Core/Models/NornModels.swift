@@ -174,6 +174,7 @@ nonisolated struct NornCapabilities: Codable, Hashable, Sendable {
     /// `fleet-only` exposes the infrastructure authority, not a runtime
     /// control-plane. Clients must not infer app or host state from it.
     var authority: String? = nil
+    var mode: String? = nil
 
     var isFleetAuthorityOnly: Bool {
         authority == "fleet-only" || features.contains("fleet-authority-only-v1")

@@ -3,6 +3,327 @@ import XCTest
 
 @MainActor
 final class NornAppModelTests: XCTestCase {
+    func testLifecycleReadsRequireAuthenticatedReaderAndContainedDirectoryOperator() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "reader", scopes: ["api:read"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.features += ["fleet-lifecycle-directory-v1", "fleet-lifecycle-read-v1", "fleet-target-directory-v1", "fleet-lifecycle-contained-bot-request-v1"]
+        model.snapshot.capabilities.endpoints["fleetLifecycleDirectory"] = "/api/v1/fleet/lifecycle/operations"
+        model.snapshot.capabilities.endpoints["fleetLifecycleOperation"] = "/api/v1/fleet/lifecycle/operations/{operationID}"
+        model.snapshot.capabilities.endpoints["fleetTargetDirectory"] = "/api/v1/fleet/targets"
+        model.snapshot.capabilities.endpoints["fleetLifecycleContainedBotRequest"] = "/api/v1/fleet/lifecycle/contained/operations/{operationID}/bot-request"
+
+        model.snapshot.capabilities.auth.scopes = ["admin","api:read","platform:operate"]
+        model.snapshot.capabilities.mode = "unknown"
+        XCTAssertFalse(model.fleetLifecycleReadSupported)
+        model.snapshot.capabilities.mode = "normal-fleet"
+        XCTAssertTrue(model.fleetTargetDirectorySupported)
+        XCTAssertTrue(model.fleetLifecycleDirectorySupported)
+        model.snapshot.capabilities.mode = "local-review"
+        XCTAssertFalse(model.fleetTargetDirectorySupported)
+        XCTAssertTrue(model.fleetLifecycleReadSupported)
+        XCTAssertFalse(model.fleetLifecycleDirectorySupported, "contained directory additionally requires platform operation")
+        XCTAssertFalse(model.containedLifecycleBotRequestSupported)
+
+        model.snapshot.capabilities.auth.principal?.scopes = []
+        XCTAssertFalse(model.fleetTargetDirectorySupported)
+        XCTAssertFalse(model.fleetLifecycleReadSupported)
+        XCTAssertFalse(model.fleetLifecycleDirectorySupported)
+
+        model.snapshot.capabilities.auth.principal?.scopes = ["api:read", "platform:operate"]
+        XCTAssertTrue(model.fleetLifecycleDirectorySupported)
+        XCTAssertTrue(model.containedLifecycleBotRequestSupported)
+
+        model.snapshot.capabilities.auth.principal?.scopes = ["admin"]
+        XCTAssertFalse(model.fleetLifecycleReadSupported)
+        XCTAssertFalse(model.fleetTargetDirectorySupported)
+        model.snapshot.capabilities.mode = "normal-fleet"
+        XCTAssertTrue(model.fleetTargetDirectorySupported, "ordinary admin retains read permission")
+        XCTAssertTrue(model.fleetLifecycleReadSupported, "ordinary admin retains individual read permission")
+        XCTAssertTrue(model.fleetLifecycleDirectorySupported, "ordinary admin has directory access")
+        XCTAssertFalse(model.containedLifecycleBotRequestSupported, "admin alone cannot read bot status")
+
+        model.snapshot.capabilities.auth.principal = nil
+        XCTAssertFalse(model.fleetTargetDirectorySupported)
+        XCTAssertFalse(model.fleetLifecycleReadSupported)
+        XCTAssertFalse(model.fleetLifecycleDirectorySupported)
+        XCTAssertFalse(model.containedLifecycleBotRequestSupported)
+    }
+
+    func testContainedBotStatusRequiresExactAdvertisedRoute() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "operator", scopes: ["api:read", "platform:operate"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.mode = "local-review"
+        model.snapshot.capabilities.auth.scopes = ["api:read", "platform:operate"]
+        model.snapshot.capabilities.features.append("fleet-lifecycle-read-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleOperation"] = "/api/v1/fleet/lifecycle/operations/{operationID}"
+        model.snapshot.capabilities.features.append("fleet-lifecycle-contained-bot-request-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleContainedBotRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/bot-request"
+        XCTAssertFalse(model.containedLifecycleBotRequestSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleContainedBotRequest"] = "/api/v1/fleet/lifecycle/contained/operations/{operationID}/bot-request"
+        XCTAssertTrue(model.containedLifecycleBotRequestSupported)
+        model.snapshot.capabilities.mode = "normal-fleet"
+        XCTAssertFalse(model.containedLifecycleBotRequestSupported)
+        model.snapshot.capabilities.mode = "local-review"
+        model.snapshot.capabilities.auth.scopes = ["api:read"]
+        XCTAssertFalse(model.containedLifecycleBotRequestSupported)
+    }
+
+    func testContainedLocalPlanningRequiresIdentityScopesAndExactRoutesWithoutExecutionAuthority() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Contained", baseURL: URL(string: "https://contained.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(
+            authenticated: true,
+            subject: "local-planner",
+            scopes: ["api:read", "platform:operate"]
+        )
+        let model = NornAppModel(
+            profileStore: store,
+            clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") }
+        )
+        await model.start()
+        model.snapshot.capabilities.mode = "local-review"
+        model.snapshot.capabilities.auth.scopes = ["api:read", "platform:operate"]
+        model.snapshot.capabilities.features += [
+            "fleet-lifecycle-contained-planning-v1",
+            "fleet-lifecycle-plan-selection-v1",
+            "fleet-lifecycle-plan-verification-v1",
+            "fleet-lifecycle-approval-challenge-v1",
+        ]
+        model.snapshot.capabilities.endpoints["fleetLifecyclePlanSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection"
+        model.snapshot.capabilities.endpoints["fleetLifecyclePlanVerification"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification"
+        model.snapshot.capabilities.endpoints["fleetLifecycleApprovalChallenge"] = "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge"
+
+        XCTAssertTrue(model.canSelectLifecyclePlan)
+        XCTAssertTrue(model.canRequestLifecyclePlanVerification)
+        XCTAssertTrue(model.canPrepareLifecycleApprovalChallenge)
+        XCTAssertFalse(model.canRequestLifecycleExecution)
+        XCTAssertFalse(model.canRequestLifecyclePlanLaunch)
+        XCTAssertFalse(model.canRetryLifecyclePlanVerification)
+        XCTAssertFalse(model.canSelectLifecycleApprovalReview)
+
+        model.snapshot.capabilities.auth.principal?.subject = "  "
+        XCTAssertFalse(model.canSelectLifecyclePlan)
+        XCTAssertFalse(model.canRequestLifecyclePlanVerification)
+        XCTAssertFalse(model.canPrepareLifecycleApprovalChallenge)
+        model.snapshot.capabilities.auth.principal?.subject = "local-planner"
+
+        model.snapshot.capabilities.auth.principal?.scopes = ["platform:operate"]
+        XCTAssertFalse(model.canSelectLifecyclePlan)
+        model.snapshot.capabilities.auth.principal?.scopes = ["api:read"]
+        XCTAssertFalse(model.canRequestLifecyclePlanVerification)
+        model.snapshot.capabilities.auth.principal?.scopes = ["api:read", "platform:operate"]
+        model.snapshot.capabilities.auth.scopes = ["api:read"]
+        XCTAssertFalse(model.canPrepareLifecycleApprovalChallenge)
+        model.snapshot.capabilities.auth.scopes = ["api:read", "platform:operate"]
+
+        let routes = [
+            "fleetLifecyclePlanSelection",
+            "fleetLifecyclePlanVerification",
+            "fleetLifecycleApprovalChallenge",
+        ]
+        for route in routes {
+            let expected = model.snapshot.capabilities.endpoints[route]
+            model.snapshot.capabilities.endpoints[route] = "/wrong"
+            XCTAssertFalse(model.canSelectLifecyclePlan)
+            XCTAssertFalse(model.canRequestLifecyclePlanVerification)
+            XCTAssertFalse(model.canPrepareLifecycleApprovalChallenge)
+            model.snapshot.capabilities.endpoints[route] = expected
+        }
+
+        model.snapshot.capabilities.mode = "normal-fleet"
+        XCTAssertFalse(model.canSelectLifecyclePlan)
+        XCTAssertFalse(model.canRequestLifecyclePlanVerification)
+        XCTAssertFalse(model.canPrepareLifecycleApprovalChallenge)
+        model.snapshot.capabilities.mode = "local-review"
+        model.snapshot.capabilities.authority = nil
+        XCTAssertFalse(model.canSelectLifecyclePlan)
+        XCTAssertFalse(model.canRequestLifecyclePlanVerification)
+        XCTAssertFalse(model.canPrepareLifecycleApprovalChallenge)
+    }
+
+    func testContainedLocalPlanningRejectsUnsafeRunIdentifiersBeforeClientAuthority() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Contained", baseURL: URL(string: "https://contained.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(
+            authenticated: true,
+            subject: "local-planner",
+            scopes: ["api:read", "platform:operate"]
+        )
+        let model = NornAppModel(
+            profileStore: store,
+            clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") }
+        )
+        await model.start()
+        model.snapshot.capabilities.mode = "local-review"
+        model.snapshot.capabilities.auth.scopes = ["api:read", "platform:operate"]
+        model.snapshot.capabilities.features += [
+            "fleet-lifecycle-contained-planning-v1",
+            "fleet-lifecycle-plan-selection-v1",
+            "fleet-lifecycle-plan-verification-v1",
+            "fleet-lifecycle-approval-challenge-v1",
+        ]
+        model.snapshot.capabilities.endpoints["fleetLifecyclePlanSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection"
+        model.snapshot.capabilities.endpoints["fleetLifecyclePlanVerification"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification"
+        model.snapshot.capabilities.endpoints["fleetLifecycleApprovalChallenge"] = "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge"
+        let context = model.issueMutationContext()
+        let authority = profile.baseURL.standardized.absoluteString
+
+        for runID in [UInt64(0), UInt64(9_007_199_254_740_992)] {
+            do {
+                _ = try await model.selectLifecyclePlan(
+                    operationID: "operation-1", runID: runID, authority: authority, context: context
+                )
+                XCTFail("unsafe plan-selection run ID was accepted: \(runID)")
+            } catch {}
+            do {
+                _ = try await model.requestLifecyclePlanVerification(
+                    operationID: "operation-1", runID: runID, authority: authority, context: context
+                )
+                XCTFail("unsafe plan-verification run ID was accepted: \(runID)")
+            } catch {}
+        }
+
+        XCTAssertFalse(model.canRequestLifecycleExecution)
+    }
+
+    func testTopologyDraftRequiresReaderScopeAndExactAdvertisedRoute() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "reader", scopes: ["api:read"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.mode = "normal-fleet"
+        model.snapshot.capabilities.auth.scopes = ["api:read"]
+        model.snapshot.capabilities.features.append("fleet-lifecycle-topology-draft-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}"
+        model.snapshot.capabilities.features.append("fleet-lifecycle-topology-draft-request-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}"
+        XCTAssertTrue(model.fleetTopologyRequestSupported)
+        XCTAssertFalse(model.canRequestFleetTopologyDraft)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] = "/wrong"
+        XCTAssertFalse(model.fleetTopologyRequestSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}"
+        model.snapshot.capabilities.features.append("fleet-lifecycle-topology-draft-diagnostic-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic"
+        XCTAssertTrue(model.fleetTopologyDiagnosticSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] = "/wrong"
+        XCTAssertFalse(model.fleetTopologyDiagnosticSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic"
+        model.snapshot.capabilities.mode = "local-review"
+        XCTAssertFalse(model.fleetTopologyDraftSupported)
+        XCTAssertFalse(model.fleetTopologyRequestSupported)
+        model.snapshot.capabilities.mode = "normal-fleet"
+        XCTAssertTrue(model.fleetTopologyDraftSupported)
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        model.snapshot.capabilities.features.append("fleet-lifecycle-draft-revision-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevision"] = "/wrong"
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevision"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-report"
+        XCTAssertTrue(model.fleetDraftRevisionSupported)
+        model.snapshot.capabilities.features.append("fleet-lifecycle-draft-revision-poll-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionPoll"] = "/wrong"
+        XCTAssertFalse(model.fleetDraftRevisionPollSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionPoll"] = "/api/v1/fleet/lifecycle/draft-revision-controller/poll"
+        XCTAssertTrue(model.fleetDraftRevisionPollSupported)
+        model.snapshot.capabilities.features.append("fleet-lifecycle-draft-revision-request-v1")
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionRequest"] = "/wrong"
+        XCTAssertFalse(model.fleetDraftRevisionRequestSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-request"
+        XCTAssertTrue(model.fleetDraftRevisionRequestSupported)
+        XCTAssertFalse(model.canRequestFleetDraftRevision)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] = "/wrong"
+        XCTAssertFalse(model.fleetTopologyDraftSupported)
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        XCTAssertFalse(model.fleetDraftRevisionRequestSupported)
+        model.snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}"
+        model.snapshot.capabilities.auth.principal?.scopes = ["platform:operate"]
+        XCTAssertFalse(model.fleetDraftRevisionPollSupported)
+        XCTAssertFalse(model.fleetTopologyDraftSupported)
+        XCTAssertFalse(model.fleetDraftRevisionSupported)
+        XCTAssertFalse(model.fleetTopologyDiagnosticSupported)
+    }
+    func testLifecycleControlsRequireExactAdvertisedRoutes() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "operator", scopes: ["api:read", "platform:operate"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.features += ["fleet-lifecycle-request-v1", "fleet-external-removal-stage-requests-v1", "fleet-lifecycle-execution-request-v1"]
+        model.snapshot.capabilities.endpoints["fleetLifecycleRequest"] = "/api/v1/fleet/lifecycle/requests"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalStageRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}"
+        model.snapshot.capabilities.endpoints["fleetLifecycleExecutionRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request"
+        XCTAssertTrue(model.canRequestFleetLifecycle)
+        XCTAssertTrue(model.canRequestExternalRemovalStages)
+        XCTAssertTrue(model.canRequestLifecycleExecution)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalStageRequests"] = "/wrong"
+        XCTAssertFalse(model.canRequestExternalRemovalStages)
+        XCTAssertTrue(model.canRequestLifecycleExecution)
+        model.snapshot.capabilities.endpoints["fleetLifecycleExecutionRequest"] = "/wrong"
+        XCTAssertFalse(model.canRequestLifecycleExecution)
+        model.snapshot.capabilities.endpoints["fleetLifecycleRequest"] = "/wrong"
+        XCTAssertFalse(model.canRequestFleetLifecycle)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalStageRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}"
+        XCTAssertFalse(model.canRequestExternalRemovalStages)
+    }
+
+    func testMarkerCapabilityRequiresExactRoutesAndOperatorScope() async {
+        let suite = #function
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Fleet", baseURL: URL(string: "https://fleet.example.test")!)
+        store.saveProfiles([profile]); store.saveSelection(profile.id)
+        let principal = NornCapabilities.Authentication.Principal(authenticated: true, subject: "operator", scopes: ["api:read", "platform:operate"])
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in ScopeProbeClient(principal: principal, authority: "fleet-only") })
+        await model.start()
+        model.snapshot.capabilities.features += ["fleet-external-removal-marker-request-v1", "fleet-external-removal-marker-review-v1"]
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReview"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review"
+        XCTAssertTrue(model.fleetMarkerSupported)
+        XCTAssertTrue(model.canRequestFleetMarker)
+        XCTAssertFalse(model.fleetMarkerChallengeSupported)
+        XCTAssertFalse(model.fleetMarkerReviewSelectionSupported)
+        model.snapshot.capabilities.features += ["fleet-external-removal-marker-challenge-v1", "fleet-external-removal-marker-approval-observation-v1"]
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerChallenge"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReviewSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-selection"
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerApprovalObservation"] = "/wrong"
+        XCTAssertTrue(model.fleetMarkerChallengeSupported)
+        XCTAssertFalse(model.fleetMarkerReviewSelectionSupported)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerApprovalObservation"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation"
+        XCTAssertTrue(model.fleetMarkerReviewSelectionSupported)
+        model.snapshot.capabilities.auth.principal?.scopes = ["api:read"]
+        XCTAssertTrue(model.fleetMarkerSupported)
+        XCTAssertFalse(model.canRequestFleetMarker)
+        model.snapshot.capabilities.endpoints["fleetExternalRemovalMarkerReview"] = "/wrong"
+        XCTAssertFalse(model.fleetMarkerSupported)
+        XCTAssertFalse(model.fleetMarkerChallengeSupported)
+        XCTAssertFalse(model.fleetMarkerReviewSelectionSupported)
+        XCTAssertFalse(model.canRequestFleetMarker)
+    }
     @MainActor
     func testModelRequiresDedicatedCapabilityAndWritePermission() async {
         let defaults = UserDefaults(suiteName: #function)!
@@ -24,6 +345,105 @@ final class NornAppModelTests: XCTestCase {
         model.snapshot.capabilities.auth.principal?.scopes = ["api:read"]
         XCTAssertFalse(model.canUseLocalExecutor)
         XCTAssertNil(model.localExecutorRequester)
+    }
+
+    func testCreateLaunchReviewRequiresCurrentAuthorizedMutationContext() async throws {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Launch", baseURL: URL(string: "https://launch.example.test")!)
+        store.saveProfiles([profile])
+        store.saveSelection(profile.id)
+        let client = LaunchAuthorityClient(review: try launchReviewFixture())
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in client })
+        let staleContext = model.issueMutationContext()
+
+        await model.start()
+        let request = NornLaunchReviewRequest(
+            intent: .init(name: "orders", source: "workspace", environment: "local", revision: "0123456789abcdef", workloads: []),
+            ref: "refs/heads/main",
+            mappings: [:]
+        )
+
+        let rejected = await model.createLaunchReview(request, context: staleContext)
+        let accepted = await model.createLaunchReview(request, context: model.issueMutationContext())
+        let createReviewCalls = await client.createReviewCallCount()
+
+        XCTAssertNil(rejected)
+        XCTAssertEqual(accepted?.id, "review-1")
+        XCTAssertEqual(createReviewCalls, 1)
+    }
+
+    func testLaunchReviewRehearsalRejectsResponseFromStaleConnection() async throws {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let first = NornServerProfile(name: "First", baseURL: URL(string: "https://first.example.test")!)
+        let second = NornServerProfile(name: "Second", baseURL: URL(string: "https://second.example.test")!)
+        store.saveProfiles([first, second])
+        store.saveSelection(first.id)
+        let control = LaunchRehearsalControl()
+        let firstClient = LaunchAuthorityClient(review: try launchReviewFixture(), rehearsal: try launchRehearsalFixture(), rehearsalControl: control)
+        let secondClient = LaunchAuthorityClient(review: try launchReviewFixture(), rehearsal: try launchRehearsalFixture())
+        let model = NornAppModel(profileStore: store, clientFactory: { profile in
+            profile.id == first.id ? firstClient : secondClient
+        })
+        await model.start()
+        let context = model.issueMutationContext()
+
+        let lookup = Task { await model.launchReviewRehearsal(id: "review-1", context: context) }
+        await control.waitUntilStarted()
+        await model.selectProfile(id: second.id)
+        await control.release()
+        let result = await lookup.value
+        let rehearsalCalls = await firstClient.rehearsalCallCount()
+
+        XCTAssertNil(result)
+        XCTAssertEqual(rehearsalCalls, 1)
+    }
+
+    func testLaunchReviewActionSeparatesRequesterAndInboxAuthority() async throws {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Launch", baseURL: URL(string: "https://launch.example.test")!)
+        store.saveProfiles([profile])
+        store.saveSelection(profile.id)
+        let client = LaunchAuthorityClient(review: try launchReviewFixture(), isAdmin: true)
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in client })
+        await model.start()
+        let context = model.issueMutationContext()
+
+        model.openLaunchReview("own-review", isInbox: false)
+        let requesterReceipt = await model.performLaunchReviewAction(
+            id: "own-review", digest: "sha256:review", action: .request,
+            idempotencyKey: "request-own-review", context: context
+        )
+        model.openLaunchReview("inbox-review", isInbox: true)
+        let forbiddenRequesterReceipt = await model.performLaunchReviewAction(
+            id: "inbox-review", digest: "sha256:review", action: .cancel,
+            idempotencyKey: "cancel-inbox-review", context: context
+        )
+        let reviewerReceipt = await model.performLaunchReviewAction(
+            id: "inbox-review", digest: "sha256:review", action: .approve,
+            idempotencyKey: "approve-inbox-review", context: context
+        )
+        let actions = await client.recordedActions()
+
+        XCTAssertNotNil(requesterReceipt)
+        XCTAssertNil(forbiddenRequesterReceipt)
+        XCTAssertNotNil(reviewerReceipt)
+        XCTAssertEqual(actions, [.request, .approve])
+    }
+
+    private func launchReviewFixture() throws -> NornLaunchReview {
+        let json = #"{"id":"review-1","digest":"sha256:review","scenario":{"version":"1","discovery":{"workloads":[]},"plan":{"intent":{"name":"orders","source":"workspace","environment":"local","revision":"0123456789abcdef","workloads":[]},"specYaml":"services: {}"},"readiness":{"status":"ready","findings":[]},"verification":{"status":"unknown","findings":[]}},"candidates":[]}"#
+        return try JSONDecoder().decode(NornLaunchReview.self, from: Data(json.utf8))
+    }
+
+    private func launchRehearsalFixture() throws -> NornLaunchRehearsal {
+        let json = #"{"reviewId":"review-1","operationId":"operation-1","revision":"0123456789abcdef","mode":"healthy","status":"verified","activeRevision":"0123456789abcdef","observations":[],"verification":{"status":"verified","findings":[]},"events":[],"updatedAt":"2026-12-25T00:00:00Z"}"#
+        return try JSONDecoder().decode(NornLaunchRehearsal.self, from: Data(json.utf8))
     }
 
     private func releaseQualification(id: String, app: String) -> NornReleaseQualification {
@@ -2525,6 +2945,114 @@ private struct PartialDashboardClient: NornClientProtocol {
             startedAt: Date(timeIntervalSince1970: timestamp - 10),
             updatedAt: Date(timeIntervalSince1970: timestamp),
             finishedAt: Date(timeIntervalSince1970: timestamp)
+        )
+    }
+}
+
+private actor LaunchRehearsalControl {
+    private var started = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func checkpoint() async {
+        started = true
+        let waiters = startWaiters
+        startWaiters = []
+        waiters.forEach { $0.resume() }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilStarted() async {
+        guard !started else { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func release() {
+        let waiters = releaseWaiters
+        releaseWaiters = []
+        waiters.forEach { $0.resume() }
+    }
+}
+
+private actor LaunchAuthorityClient: NornClientProtocol {
+    func hostMetrics() async throws -> NornHostMetrics { try await base.hostMetrics() }
+    func health() async throws -> NornHealth { try await base.health() }
+    func serviceManifest() async throws -> NornServiceManifest { try await base.serviceManifest() }
+    func operations(activeOnly: Bool, limit: Int) async throws -> [NornOperation] {
+        try await base.operations(activeOnly: activeOnly, limit: limit)
+    }
+    func operation(id: String) async throws -> NornOperation { try await base.operation(id: id) }
+    func releases() async throws -> NornReleaseList { try await base.releases() }
+    func queue(_ request: NornMaintenanceRequest, idempotencyKey: String) async throws -> NornOperation {
+        try await base.queue(request, idempotencyKey: idempotencyKey)
+    }
+
+    nonisolated func events(after cursor: Int64?) -> AsyncThrowingStream<NornControlEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    private let review: NornLaunchReview
+    private let rehearsal: NornLaunchRehearsal?
+    private let rehearsalControl: LaunchRehearsalControl?
+    private let isAdmin: Bool
+    private var createReviewCalls = 0
+    private var rehearsalCalls = 0
+    private var actions: [NornLaunchReviewAction] = []
+    private let base = MockNornClient()
+
+    init(
+        review: NornLaunchReview,
+        rehearsal: NornLaunchRehearsal? = nil,
+        rehearsalControl: LaunchRehearsalControl? = nil,
+        isAdmin: Bool = false
+    ) {
+        self.review = review
+        self.rehearsal = rehearsal
+        self.rehearsalControl = rehearsalControl
+        self.isAdmin = isAdmin
+    }
+
+    func createReviewCallCount() -> Int { createReviewCalls }
+    func rehearsalCallCount() -> Int { rehearsalCalls }
+    func recordedActions() -> [NornLaunchReviewAction] { actions }
+
+    func capabilities() async throws -> NornCapabilities {
+        var capabilities = try await base.capabilities()
+        capabilities.auth.principal?.scopes = isAdmin
+            ? ["api:read", "api:write", "admin"]
+            : ["api:read", "api:write"]
+        capabilities.features.append(contentsOf: ["app-creation", "guided-launch-v1"])
+        capabilities.endpoints["appCreation"] = "/api/v1/apps"
+        capabilities.endpoints.removeValue(forKey: "events")
+        return capabilities
+    }
+
+    func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview {
+        createReviewCalls += 1
+        return review
+    }
+
+    func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal {
+        rehearsalCalls += 1
+        if let rehearsalControl { await rehearsalControl.checkpoint() }
+        guard let rehearsal else { throw NornClientError.invalidResponse }
+        return rehearsal
+    }
+
+    func performLaunchReviewAction(
+        id: String,
+        request: NornLaunchReviewActionRequest,
+        idempotencyKey: String
+    ) async throws -> NornLaunchReviewReceipt {
+        actions.append(request.action)
+        return .init(
+            reviewId: id,
+            digest: request.digest,
+            status: request.action == .approve ? .approved : .pending,
+            requester: "operator-1",
+            decider: request.action == .approve ? "admin-1" : nil,
+            operationId: nil,
+            updatedAt: "2026-12-25T00:00:00Z"
         )
     }
 }
