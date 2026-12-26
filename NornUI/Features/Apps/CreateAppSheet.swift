@@ -99,7 +99,13 @@ struct CreateAppSheet: View {
                 .pickerStyle(.segmented)
             }
 
-            if isRepositoryMode { repositoryForm } else { blankForm }
+            if isRepositoryMode {
+                repositoryForm
+                    .formStyle(.grouped)
+                    .frame(minHeight: 240, idealHeight: 440, maxHeight: 500)
+            } else {
+                blankForm
+            }
 
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).accessibilityLabel("Error: \(errorMessage)")

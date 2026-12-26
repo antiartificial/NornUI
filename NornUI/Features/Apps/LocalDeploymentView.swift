@@ -75,7 +75,10 @@ struct LocalDeploymentView: View {
         .onChange(of: profileID) { _, _ in reset() }
         .onChange(of: review.id) { _, _ in reset() }
         .onChange(of: review.digest) { _, _ in reset() }
-        .onChange(of: receipt.updatedAt) { _, _ in reset() }
+        .onChange(of: receipt.updatedAt) { _, _ in
+            reset()
+            loadGrant()
+        }
         .onChange(of: canUseLocalExecutor) { _, allowed in if !allowed { reset() } }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
