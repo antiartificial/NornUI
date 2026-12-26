@@ -36,6 +36,8 @@ nonisolated protocol NornClientProtocol: Sendable {
 	func launchReviewStatus(id: String) async throws -> NornLaunchReviewStatusLookup
 	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal
 	func performLaunchReviewAction(id: String, request: NornLaunchReviewActionRequest, idempotencyKey: String) async throws -> NornLaunchReviewReceipt
+	func localDeployment(reviewID: String) async throws -> NornLocalDeployment
+	func performLocalDeployment(reviewID: String, request: NornLocalDeploymentRequest, idempotencyKey: String) async throws -> NornLocalDeployment
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt
 	func releaseQualifications(app: String) async throws -> [NornReleaseQualification]
 	func preflightRelease(app: String, request: NornReleaseActionRequest, idempotencyKey: String) async throws -> NornOperation
@@ -87,6 +89,8 @@ extension NornClientProtocol {
 	func launchReviewStatus(id: String) async throws -> NornLaunchReviewStatusLookup { throw NornClientError.invalidResponse }
 	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal { throw NornClientError.invalidResponse }
 	func performLaunchReviewAction(id: String, request: NornLaunchReviewActionRequest, idempotencyKey: String) async throws -> NornLaunchReviewReceipt { throw NornClientError.invalidResponse }
+	func localDeployment(reviewID: String) async throws -> NornLocalDeployment { throw NornClientError.invalidResponse }
+	func performLocalDeployment(reviewID: String, request: NornLocalDeploymentRequest, idempotencyKey: String) async throws -> NornLocalDeployment { throw NornClientError.invalidResponse }
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt { throw NornClientError.invalidResponse }
 	func releaseQualifications(app: String) async throws -> [NornReleaseQualification] { [] }
 	func preflightRelease(app: String, request: NornReleaseActionRequest, idempotencyKey: String) async throws -> NornOperation { throw NornClientError.invalidResponse }

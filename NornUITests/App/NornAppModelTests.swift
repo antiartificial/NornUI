@@ -3,6 +3,29 @@ import XCTest
 
 @MainActor
 final class NornAppModelTests: XCTestCase {
+    @MainActor
+    func testModelRequiresDedicatedCapabilityAndWritePermission() async {
+        let defaults = UserDefaults(suiteName: #function)!
+        defaults.removePersistentDomain(forName: #function)
+        let store = NornProfileStore(defaults: defaults)
+        let profile = NornServerProfile(name: "Writer", baseURL: URL(string: "https://writer.example.test")!)
+        store.saveProfiles([profile])
+        store.saveSelection(profile.id)
+        let writer = NornCapabilities.Authentication.Principal(authenticated: true, subject: "writer", scopes: ["api:read", "api:write"], launchOperator: "mapped-requester")
+        let model = NornAppModel(profileStore: store, clientFactory: { _ in
+            ScopeProbeClient(principal: writer, supportsAppCreation: true, supportsReleasePipeline: true)
+        })
+        XCTAssertFalse(model.canUseLocalExecutor)
+        await model.start()
+        XCTAssertFalse(model.canUseLocalExecutor)
+        model.snapshot.capabilities.features.append("launch-executor-local-v1")
+        XCTAssertTrue(model.canUseLocalExecutor)
+        XCTAssertEqual(model.localExecutorRequester, "mapped-requester")
+        model.snapshot.capabilities.auth.principal?.scopes = ["api:read"]
+        XCTAssertFalse(model.canUseLocalExecutor)
+        XCTAssertNil(model.localExecutorRequester)
+    }
+
     private func releaseQualification(id: String, app: String) -> NornReleaseQualification {
         NornReleaseQualification(
             schemaVersion: "norn.release-qualification/v2",

@@ -328,6 +328,15 @@ final class NornAppModel {
     var canManageApps: Bool { canWriteRuntime && appCreationSupported }
     var canReadLaunchHistory: Bool { canReadRuntime && appCreationSupported && snapshot.capabilities.features.contains("guided-launch-v1") }
     var canReviewLaunchInbox: Bool { canReadAudit && canReadLaunchHistory }
+    var canUseLocalExecutor: Bool {
+        canManageApps && snapshot.capabilities.features.contains("launch-executor-local-v1")
+    }
+    var localExecutorRequester: String? {
+        guard canUseLocalExecutor,
+              let subject = snapshot.capabilities.authenticatedPrincipal?.launchOperator,
+              !subject.isEmpty else { return nil }
+        return subject
+    }
 
     /// Capture this on the main actor before scheduling a mutation Task.
     func issueMutationContext() -> NornMutationContext {
@@ -750,6 +759,69 @@ final class NornAppModel {
 			lastError = error.localizedDescription
 			return nil
 		}
+	}
+
+	func loadLocalDeployment(
+		review: NornLaunchReview,
+		receipt: NornLaunchReviewReceipt,
+		context: NornMutationContext
+	) async -> NornLocalDeploymentLookup? {
+		guard let client,
+			  isValidMutationContext(context, permits: localExecutorAccessMatches(review: review, receipt: receipt)) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let deployment = try await client.localDeployment(reviewID: review.id)
+			guard isCurrentConnection(generation: generation, profileID: profileID),
+				  LocalDeploymentView.grantMatches(deployment, review: review) else { return nil }
+			return .found(deployment)
+		} catch let NornClientError.http(status, _, _) where status == 404 {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return .missing
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func performLocalDeployment(
+		review: NornLaunchReview,
+		receipt: NornLaunchReviewReceipt,
+		request: NornLocalDeploymentRequest,
+		idempotencyKey: String,
+		context: NornMutationContext
+	) async -> NornLocalDeployment? {
+		guard let client,
+			  isValidMutationContext(context, permits: localExecutorAccessMatches(review: review, receipt: receipt)),
+			  request.digest == review.digest,
+			  request.revision == review.scenario.plan.intent.revision,
+			  request.target == "local-guest",
+			  !request.artifact.isEmpty,
+			  request.action == "deploy" || request.action == "recover",
+			  !idempotencyKey.isEmpty else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let deployment = try await client.performLocalDeployment(
+				reviewID: review.id,
+				request: request,
+				idempotencyKey: idempotencyKey
+			)
+			guard isCurrentConnection(generation: generation, profileID: profileID),
+				  LocalDeploymentView.grantMatches(deployment, review: review),
+				  LocalDeploymentView.requestMatchesGrant(request, grant: deployment) else { return nil }
+			return deployment
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	private func localExecutorAccessMatches(review: NornLaunchReview, receipt: NornLaunchReviewReceipt) -> Bool {
+		guard let requester = localExecutorRequester else { return false }
+		return LocalDeploymentView.receiptMatches(review: review, receipt: receipt, requester: requester)
 	}
 
 	func setAppDeployment(app: String, enabled: Bool, context: NornMutationContext) async {

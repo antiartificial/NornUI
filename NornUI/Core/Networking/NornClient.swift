@@ -352,6 +352,35 @@ actor NornClient: NornClientProtocol {
 		return try Self.validatedLaunchReceipt(response, reviewID: value, digest: request.digest)
 	}
 
+	func localDeployment(reviewID: String) async throws -> NornLocalDeployment {
+		guard Self.isLowerHex(reviewID, count: 32) else { throw NornClientError.invalidResponse }
+		let response: NornLocalDeployment = try await localDeploymentResponse(
+			path: "api/v1/launch/reviews/\(reviewID)/deployment",
+			method: "GET"
+		)
+		return try Self.validatedLocalDeployment(response, reviewID: reviewID)
+	}
+
+	func performLocalDeployment(
+		reviewID: String,
+		request: NornLocalDeploymentRequest,
+		idempotencyKey: String
+	) async throws -> NornLocalDeployment {
+		let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard Self.isLowerHex(reviewID, count: 32),
+			  Self.validLocalDeploymentRequest(request) else {
+			throw NornClientError.invalidResponse
+		}
+		guard !key.isEmpty, key.count <= 200 else { throw NornClientError.invalidIdempotencyKey }
+		let response: NornLocalDeployment = try await localDeploymentResponse(
+			path: "api/v1/launch/reviews/\(reviewID)/deployment",
+			method: "POST",
+			body: Self.encoder.encode(request),
+			idempotencyKey: key
+		)
+		return try Self.validatedLocalDeployment(response, reviewID: reviewID, request: request)
+	}
+
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt {
 		struct Body: Encodable { let enabled: Bool }
 		return try await perform(path: "api/v1/apps/\(app.pathComponentEncoded)/deployment", method: "PUT", body: Self.encoder.encode(Body(enabled: enabled)))
@@ -555,6 +584,42 @@ actor NornClient: NornClientProtocol {
             idempotencyKey: idempotencyKey
         )
     }
+
+	private func localDeploymentResponse<Value: Decodable>(
+		path: String,
+		method: String,
+		body: Data? = nil,
+		idempotencyKey: String? = nil
+	) async throws -> Value {
+		do {
+			return try await perform(
+				path: path,
+				method: method,
+				body: body,
+				idempotencyKey: idempotencyKey
+			)
+		} catch let error as NornClientError {
+			switch error {
+			case .decoding:
+				throw NornClientError.invalidResponse
+			case let .http(status, _, requestID):
+				let message: String?
+				switch status {
+				case 404:
+					message = "No local deployment grant is available."
+				case 409:
+					message = "The local deployment is held or conflicts with current state."
+				case 503:
+					message = "The local deployment executor is unavailable."
+				default:
+					message = nil
+				}
+				throw NornClientError.http(status: status, message: message, requestID: requestID)
+			default:
+				throw error
+			}
+		}
+	}
 
     private func perform<Value: Decodable>(
         url: URL,
@@ -808,6 +873,117 @@ actor NornClient: NornClientProtocol {
 			throw NornClientError.invalidResponse
 		}
 		return rehearsal
+	}
+
+	private nonisolated static func validLocalDeploymentRequest(_ request: NornLocalDeploymentRequest) -> Bool {
+		["deploy", "recover"].contains(request.action)
+			&& isSHA256(request.digest)
+			&& isLowerHex(request.revision, count: 40)
+			&& isSHA256(request.artifact)
+			&& request.target == "local-guest"
+	}
+
+	private nonisolated static func validatedLocalDeployment(
+		_ deployment: NornLocalDeployment,
+		reviewID: String,
+		request: NornLocalDeploymentRequest? = nil
+	) throws -> NornLocalDeployment {
+		let statuses = ["ready", "running", "verified", "rolled-back", "blocked", "attention", "interrupted"]
+		let deployBlockingReasons = ["inventory_clock_skew", "inventory_unavailable", "admission_hold"]
+		guard deployment.reviewId == reviewID,
+			  isSHA256(deployment.digest),
+			  isLowerHex(deployment.revision, count: 40),
+			  isSHA256(deployment.artifact),
+			  deployment.target == "local-guest",
+			  statuses.contains(deployment.status),
+			  !deployment.operationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+			  deployment.activeRevision.isEmpty || isLowerHex(deployment.activeRevision, count: 40),
+			  deployment.observedAt.isEmpty || validUTCDateTime(deployment.observedAt),
+			  deployment.reason.isEmpty || isSafeReason(deployment.reason),
+			  !deployBlockingReasons.contains(deployment.reason) || !deployment.canDeploy,
+			  validLocalDeploymentTimeline(deployment.timeline),
+			  validLocalDeploymentDiagnostics(deployment.diagnostics),
+			  request.map({ deployment.digest == $0.digest
+				  && deployment.revision == $0.revision
+				  && deployment.artifact == $0.artifact
+				  && deployment.target == $0.target }) ?? true else {
+			throw NornClientError.invalidResponse
+		}
+		return deployment
+	}
+
+	private nonisolated static func validLocalDeploymentDiagnostics(_ diagnostics: NornLocalDeployment.Diagnostics?) -> Bool {
+		guard let diagnostics else { return true }
+		return ["healthy", "unhealthy", "unknown", "idle"].contains(diagnostics.health)
+			&& validUTCDateTime(diagnostics.checkedAt)
+			&& ["manual", "enabled", "paused", "unknown"].contains(diagnostics.repair)
+			&& ["none", "verified", "rollback", "attention", "blocked", "unhealthy", "repair-paused", "unavailable"].contains(diagnostics.alert)
+	}
+
+	private nonisolated static func validLocalDeploymentTimeline(_ timeline: [NornLocalDeployment.Event]?) -> Bool {
+		guard let timeline else { return true }
+		let stages = ["starting", "verifying", "promoting", "verified", "rolled-back", "blocked", "attention", "interrupted"]
+		guard timeline.count <= 32,
+			  timeline.allSatisfy({ event in
+				  isSafeOperationID(event.operationId)
+					  && stages.contains(event.stage)
+					  && validUTCDateTime(event.observedAt)
+					  && (event.reason.isEmpty || isSafeReason(event.reason))
+			  }) else { return false }
+		return zip(timeline, timeline.dropFirst()).allSatisfy { newer, older in
+			guard let newerDate = utcDate(newer.observedAt),
+				  let olderDate = utcDate(older.observedAt) else { return false }
+			return newerDate >= olderDate
+		}
+	}
+
+	private nonisolated static func isSafeOperationID(_ value: String) -> Bool {
+		let bytes = Array(value.utf8)
+		return !bytes.isEmpty && bytes.count <= 128 && bytes.allSatisfy { byte in
+			(byte >= 48 && byte <= 57)
+				|| (byte >= 65 && byte <= 90)
+				|| (byte >= 97 && byte <= 122)
+				|| byte == 46
+				|| byte == 58
+				|| byte == 95
+				|| byte == 45
+		}
+	}
+
+	private nonisolated static func isSHA256(_ value: String) -> Bool {
+		value.hasPrefix("sha256:") && isLowerHex(String(value.dropFirst(7)), count: 64)
+	}
+
+	private nonisolated static func isLowerHex(_ value: String, count: Int) -> Bool {
+		value.utf8.count == count && value.utf8.allSatisfy { byte in
+			(byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+		}
+	}
+
+	private nonisolated static func validUTCDateTime(_ value: String) -> Bool {
+		utcDate(value) != nil
+	}
+
+	private nonisolated static func utcDate(_ value: String) -> Date? {
+		guard value.hasSuffix("Z") else { return nil }
+		let parser = ISO8601DateFormatter()
+		if let date = parser.date(from: value) { return date }
+		parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+		return parser.date(from: value)
+	}
+
+	private nonisolated static func isSafeReason(_ value: String) -> Bool {
+		let bytes = Array(value.utf8)
+		guard !bytes.isEmpty, bytes.count <= 100,
+			  bytes[0] >= 97, bytes[0] <= 122,
+			  let last = bytes.last,
+			  (last >= 97 && last <= 122) || (last >= 48 && last <= 57) else { return false }
+		return bytes.allSatisfy { byte in
+			(byte >= 97 && byte <= 122)
+				|| (byte >= 48 && byte <= 57)
+				|| byte == 45
+				|| byte == 95
+		}
 	}
 
     private nonisolated static func httpError(response: HTTPURLResponse, body: Data) -> NornClientError {

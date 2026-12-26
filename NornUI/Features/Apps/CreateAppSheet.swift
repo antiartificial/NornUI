@@ -39,6 +39,8 @@ struct CreateAppSheet: View {
     @State private var statusRequestGeneration = 0
     @State private var didStartInitialReview = false
     @State private var mutationGate = NornProfileBoundMutationGate<NornCreateAppRequest>()
+    let canUseLocalExecutor: Bool
+    let localExecutorRequester: String?
     let issueMutationContext: () -> NornMutationContext?
     let onCreate: (NornCreateAppRequest, NornMutationContext) async -> Bool
     let onReview: (NornLaunchReviewRequest, NornMutationContext) async -> NornLaunchReview?
@@ -46,6 +48,8 @@ struct CreateAppSheet: View {
     let onReviewStatus: (String, NornMutationContext) async -> NornLaunchReviewStatusLookup?
     let onReviewRehearsal: (String, NornMutationContext) async -> NornRehearsalLookup?
     let onReviewAction: (String, String, NornLaunchReviewAction, String, NornMutationContext) async -> NornLaunchReviewReceipt?
+    let onLocalDeployment: (NornLaunchReview, NornLaunchReviewReceipt, NornMutationContext) async -> NornLocalDeploymentLookup?
+    let onPerformLocalDeployment: (NornLaunchReview, NornLaunchReviewReceipt, NornLocalDeploymentRequest, String, NornMutationContext) async -> NornLocalDeployment?
 
     private var normalizedName: String {
         name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
@@ -60,6 +64,12 @@ struct CreateAppSheet: View {
     private var trimmedRef: String { ref.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isRepositoryValid: Bool { !normalizedName.isEmpty && !trimmedRepository.isEmpty && !trimmedRef.isEmpty && (review == nil || !selectedWorkloads.isEmpty) }
     private var isRepositoryMode: Bool { isInboxReview || source == .repository }
+    private var showsExecution: Bool {
+        guard canUseLocalExecutor, !isInboxReview, !isReviewStale, !statusCheckFailed,
+              let review, let receipt = reviewStatus?.receipt, let requester = localExecutorRequester else { return false }
+        return LocalDeploymentView.receiptMatches(review: review, receipt: receipt, requester: requester)
+    }
+
     private var reviewReceipt: NornLaunchReviewReceipt? { reviewStatus?.receipt }
     private var pendingReviewPollingID: String? {
         guard let review,
@@ -89,7 +99,13 @@ struct CreateAppSheet: View {
                 .pickerStyle(.segmented)
             }
 
-            if isRepositoryMode { repositoryForm } else { blankForm }
+            if isRepositoryMode {
+                repositoryForm
+                    .formStyle(.grouped)
+                    .frame(minHeight: 240, idealHeight: 440, maxHeight: 500)
+            } else {
+                blankForm
+            }
 
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).accessibilityLabel("Error: \(errorMessage)")
@@ -100,7 +116,7 @@ struct CreateAppSheet: View {
                     ProgressView().controlSize(.small)
                 } else if isRepositoryMode, let review, !isReviewStale {
                     if let rehearsal {
-                        Text(rehearsal.status.rawValue.capitalized + " · Active " + rehearsal.activeRevision.prefix(8))
+                        Text("Dry run · " + rehearsal.status.rawValue.capitalized)
                             .font(.callout.monospacedDigit())
                     } else {
                         Text(reviewReceipt?.status.rawValue.capitalized ?? (review.isReady ? "Ready for review" : "Needs attention"))
@@ -111,13 +127,13 @@ struct CreateAppSheet: View {
                     }
                 }
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(isWorking)
+                Button(showsExecution ? "Close" : "Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(isWorking)
                 if !isRepositoryMode {
                     Button("Create Draft") { createBlankDraft() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!isBlankValid || isWorking || !canCreate)
                         .help(canCreate ? "Create a disabled app draft" : "Requires authenticated api:write and the app-creation capability")
-                } else {
+                } else if !showsExecution {
                     repositoryAction
                         .buttonStyle(.borderedProminent)
                         .disabled(isWorking || !canCreate)
@@ -364,7 +380,7 @@ struct CreateAppSheet: View {
         }
 
         Section("Local dry run") {
-            Label("This flow rehearses the reviewed plan locally. It never deploys or queues a runner.", systemImage: "lock.shield")
+            Label("Approval allows one simulation. Deploying requires a separate grant and confirmation.", systemImage: "lock.shield")
                 .foregroundStyle(.secondary)
 
             if !review.isLocal {
@@ -398,9 +414,27 @@ struct CreateAppSheet: View {
                     .disabled(isWorking || statusCheckFailed)
             }
 
-            if reviewReceipt?.status == .rehearsed {
+            if showsExecution {
+                DisclosureGroup("Dry-run results") {
+                    rehearsalDetails(review)
+                    Button("Refresh Rehearsal Result") { refreshRehearsal(review) }.disabled(isWorking)
+                }
+            } else if reviewReceipt?.status == .rehearsed {
                 rehearsalDetails(review)
             }
+        }
+
+        if showsExecution, let receipt = reviewReceipt, let requester = localExecutorRequester {
+            LocalDeploymentView(
+                profileID: profileID,
+                review: review,
+                receipt: receipt,
+                requester: requester,
+                canUseLocalExecutor: canUseLocalExecutor,
+                issueMutationContext: issueMutationContext,
+                onLoad: onLocalDeployment,
+                onPerform: onPerformLocalDeployment
+            )
         }
     }
 
@@ -830,7 +864,7 @@ struct CreateAppSheet: View {
         case .pending: "Awaiting a decision from an independent administrator in the web review."
         case .approved: "Approved for one local dry-run submission. No deployment is authorized."
         case .rejected: "The administrator rejected this digest. Change the source to address the decision."
-        case .rehearsed: "The local rehearsal was recorded. No deployment was performed."
+        case .rehearsed: "The dry run finished. See its results below."
         case .cancelled: "The requester cancelled this review. No further action is authorized."
         }
     }
@@ -875,11 +909,11 @@ struct CreateAppSheet: View {
         case nil:
             return isInboxReview ? "Refresh status to confirm this inbox review is still pending." : "Request an independent administrator's approval for this digest."
         case .pending:
-            return isInboxReview ? "Approve or reject this exact digest after inspecting its plan." : "Wait for an independent administrator; refresh manually if automatic status is delayed."
+            return isInboxReview ? "Approve or reject this exact digest after inspecting its plan." : "Waiting for an independent administrator. You can refresh status at any time."
         case .approved:
             return isInboxReview ? "The requester can now submit one local simulation; no deployment is authorized." : "Submit the approved plan for one local simulation."
         case .rehearsed:
-            return "Inspect the latest local simulation evidence. No deployed operation occurred."
+            return showsExecution ? "Check the active revision and health under Local execution." : "Review the recorded simulation results."
         case .rejected:
             return isInboxReview ? "The decision is complete. The requester must revise the plan." : "Change the source or plan before creating a new review."
         case .cancelled:

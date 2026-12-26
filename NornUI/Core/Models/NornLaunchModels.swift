@@ -113,6 +113,53 @@ nonisolated struct NornLaunchReviewActionRequest: Codable, Hashable, Sendable {
     var digest: String
 }
 
+nonisolated struct NornLocalDeploymentRequest: Codable, Hashable, Sendable {
+    var action: String
+    var digest: String
+    var revision: String
+    var artifact: String
+    var target: String
+
+    init(action: String, digest: String, revision: String, artifact: String, target: String) {
+        self.action = action
+        self.digest = digest
+        self.revision = revision
+        self.artifact = artifact
+        self.target = target
+    }
+}
+
+nonisolated struct NornLocalDeployment: Codable, Hashable, Sendable {
+    nonisolated struct Event: Codable, Hashable, Sendable {
+        var operationId: String
+        var stage: String
+        var observedAt: String
+        var reason: String
+    }
+
+    nonisolated struct Diagnostics: Codable, Hashable, Sendable {
+        var health: String
+        var checkedAt: String
+        var repair: String
+        var alert: String
+    }
+
+    var reviewId: String
+    var digest: String
+    var revision: String
+    var artifact: String
+    var target: String
+    var status: String
+    var operationId: String
+    var activeRevision: String
+    var observedAt: String
+    var reason: String
+    var canDeploy: Bool
+    var canRecover: Bool
+    var timeline: [Event]? = nil
+    var diagnostics: Diagnostics? = nil
+}
+
 nonisolated struct NornLaunchReviewReceipt: Codable, Hashable, Sendable {
     nonisolated enum Status: String, Codable, Hashable, Sendable {
         case pending

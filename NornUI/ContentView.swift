@@ -70,6 +70,8 @@ struct ContentView: View {
 				environment: appModel.environmentID,
 				initialReviewID: appModel.selectedLaunchReviewID,
 				isInboxReview: appModel.isSelectedLaunchReviewInbox,
+				canUseLocalExecutor: appModel.canUseLocalExecutor,
+				localExecutorRequester: appModel.localExecutorRequester,
 				issueMutationContext: { appModel.issueMutationContext() }
 			) { request, context in
 				await appModel.createApp(request, context: context) != nil
@@ -86,6 +88,16 @@ struct ContentView: View {
 					id: id,
 					digest: digest,
 					action: action,
+					idempotencyKey: idempotencyKey,
+					context: context
+				)
+			} onLocalDeployment: { review, receipt, context in
+				await appModel.loadLocalDeployment(review: review, receipt: receipt, context: context)
+			} onPerformLocalDeployment: { review, receipt, request, idempotencyKey, context in
+				await appModel.performLocalDeployment(
+					review: review,
+					receipt: receipt,
+					request: request,
 					idempotencyKey: idempotencyKey,
 					context: context
 				)
