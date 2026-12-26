@@ -150,9 +150,10 @@ nonisolated struct NornCapabilities: Codable, Hashable, Sendable {
             var scopes: [String]
             var expiresAt: Date?
             var legacy: Bool?
+            var launchOperator: String? = nil
 
             enum CodingKeys: String, CodingKey {
-                case authenticated, subject, scopes, expiresAt, legacy
+                case authenticated, subject, scopes, expiresAt, legacy, launchOperator
                 case deviceID = "deviceId"
             }
         }
@@ -173,6 +174,7 @@ nonisolated struct NornCapabilities: Codable, Hashable, Sendable {
     /// `fleet-only` exposes the infrastructure authority, not a runtime
     /// control-plane. Clients must not infer app or host state from it.
     var authority: String? = nil
+    var mode: String? = nil
 
     var isFleetAuthorityOnly: Bool {
         authority == "fleet-only" || features.contains("fleet-authority-only-v1")

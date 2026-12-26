@@ -58,6 +58,23 @@ nonisolated private func captureRefreshValue<Value: Sendable>(
     }
 }
 
+nonisolated private enum NornLaunchHistoryRefreshValue: Sendable {
+    case value([NornLaunchSummary])
+    case failure(unavailable: Bool)
+}
+
+nonisolated private func captureLaunchHistoryValue(
+    _ operation: @escaping @Sendable () async throws -> [NornLaunchSummary]
+) async -> NornLaunchHistoryRefreshValue {
+    do {
+        return .value(try await operation())
+    } catch let NornClientError.http(status, _, _) where status == 404 || status == 405 {
+        return .failure(unavailable: true)
+    } catch {
+        return .failure(unavailable: false)
+    }
+}
+
 nonisolated private enum NornConnectionValidationError: LocalizedError, Sendable {
     case tokenRequiredForChangedServer
     case storedCredentialUnavailable
@@ -158,6 +175,12 @@ final class NornAppModel {
     var deploymentActivityError: String?
     var deploymentStepLoadingIDs: Set<String> = []
     var deploymentStepErrors: [String: String] = [:]
+    var launchHistory: [NornLaunchSummary] = []
+    var launchInbox: [NornLaunchSummary] = []
+    var launchHistoryError: String?
+    var isLaunchHistoryRefreshing = false
+    var selectedLaunchReviewID: String?
+    var isSelectedLaunchReviewInbox = false
     var isFleetRefreshing = false
     var selectedOperationID: String?
     var selectedAppName: String?
@@ -188,6 +211,9 @@ final class NornAppModel {
     @ObservationIgnored private var deploymentStepRequestID: UUID?
     @ObservationIgnored private var deploymentActivityRequestID: UUID?
     @ObservationIgnored private var isDeploymentActivityVisible = false
+    @ObservationIgnored private var launchHistoryTask: Task<Void, Never>?
+    @ObservationIgnored private var launchHistoryRequestID: UUID?
+    @ObservationIgnored private var isLaunchHistoryVisible = false
     @ObservationIgnored private var fleetTask: Task<Void, Never>?
     @ObservationIgnored private var overviewRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var overviewEventRefreshTask: Task<Void, Never>?
@@ -257,6 +283,7 @@ final class NornAppModel {
         deploymentActivityTask?.cancel()
         deploymentStepTask?.cancel()
         deploymentListTask?.cancel()
+        launchHistoryTask?.cancel()
         fleetTask?.cancel()
         overviewRefreshTask?.cancel()
         overviewEventRefreshTask?.cancel()
@@ -304,6 +331,17 @@ final class NornAppModel {
     var canRunPlatformMaintenance: Bool { hasScope("platform:operate") && !isFleetAuthorityOnly }
     var canRunHostAssurance: Bool { hasScope("host:operate") && !isFleetAuthorityOnly }
     var canManageApps: Bool { canWriteRuntime && appCreationSupported }
+    var canReadLaunchHistory: Bool { canReadRuntime && appCreationSupported && snapshot.capabilities.features.contains("guided-launch-v1") }
+    var canReviewLaunchInbox: Bool { canReadAudit && canReadLaunchHistory }
+    var canUseLocalExecutor: Bool {
+        canManageApps && snapshot.capabilities.features.contains("launch-executor-local-v1")
+    }
+    var localExecutorRequester: String? {
+        guard canUseLocalExecutor,
+              let subject = snapshot.capabilities.authenticatedPrincipal?.launchOperator,
+              !subject.isEmpty else { return nil }
+        return subject
+    }
 
     /// Capture this on the main actor before scheduling a mutation Task.
     func issueMutationContext() -> NornMutationContext {
@@ -633,6 +671,164 @@ final class NornAppModel {
 		}
 	}
 
+	func createLaunchReview(_ request: NornLaunchReviewRequest, context: NornMutationContext) async -> NornLaunchReview? {
+		guard let client, isValidMutationContext(context, permits: canManageApps) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let review = try await client.createLaunchReview(request)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return review
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func launchReview(id: String, context: NornMutationContext) async -> NornLaunchReview? {
+		guard let client, isValidMutationContext(context, permits: canManageApps || canReviewLaunchInbox) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let review = try await client.launchReview(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return review
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func launchReviewStatus(id: String, context: NornMutationContext) async -> NornLaunchReviewStatusLookup? {
+		guard let client, isValidMutationContext(context, permits: canManageApps || canReviewLaunchInbox) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let status = try await client.launchReviewStatus(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return status
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func launchReviewRehearsal(id: String, context: NornMutationContext) async -> NornRehearsalLookup? {
+		guard let client, isValidMutationContext(context, permits: canManageApps || canReviewLaunchInbox) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let rehearsal = try await client.launchReviewRehearsal(id: id)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return .found(rehearsal)
+        } catch let NornClientError.http(status, _, _) where status == 404 {
+            guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+            return .missing
+        } catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func performLaunchReviewAction(
+		id: String,
+		digest: String,
+		action: NornLaunchReviewAction,
+		idempotencyKey: String,
+		context: NornMutationContext
+	) async -> NornLaunchReviewReceipt? {
+		let isPermitted: Bool
+		if isSelectedLaunchReviewInbox {
+			isPermitted = !action.isRequesterAction && canReviewLaunchInbox
+		} else {
+			isPermitted = action.isRequesterAction ? canManageApps : canReviewLaunchInbox
+		}
+		guard let client,
+			  isValidMutationContext(context, permits: isPermitted) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let receipt = try await client.performLaunchReviewAction(
+				id: id,
+				request: .init(action: action, digest: digest),
+				idempotencyKey: idempotencyKey
+			)
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return receipt
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func loadLocalDeployment(
+		review: NornLaunchReview,
+		receipt: NornLaunchReviewReceipt,
+		context: NornMutationContext
+	) async -> NornLocalDeploymentLookup? {
+		guard let client,
+			  isValidMutationContext(context, permits: localExecutorAccessMatches(review: review, receipt: receipt)) else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let deployment = try await client.localDeployment(reviewID: review.id)
+			guard isCurrentConnection(generation: generation, profileID: profileID),
+				  LocalDeploymentView.grantMatches(deployment, review: review) else { return nil }
+			return .found(deployment)
+		} catch let NornClientError.http(status, _, _) where status == 404 {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			return .missing
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	func performLocalDeployment(
+		review: NornLaunchReview,
+		receipt: NornLaunchReviewReceipt,
+		request: NornLocalDeploymentRequest,
+		idempotencyKey: String,
+		context: NornMutationContext
+	) async -> NornLocalDeployment? {
+		guard let client,
+			  isValidMutationContext(context, permits: localExecutorAccessMatches(review: review, receipt: receipt)),
+			  request.digest == review.digest,
+			  request.revision == review.scenario.plan.intent.revision,
+			  request.target == "local-guest",
+			  !request.artifact.isEmpty,
+			  request.action == "deploy" || request.action == "recover",
+			  !idempotencyKey.isEmpty else { return nil }
+		let generation = context.connectionGeneration; let profileID = context.profileID
+		lastError = nil
+		do {
+			let deployment = try await client.performLocalDeployment(
+				reviewID: review.id,
+				request: request,
+				idempotencyKey: idempotencyKey
+			)
+			guard isCurrentConnection(generation: generation, profileID: profileID),
+				  LocalDeploymentView.grantMatches(deployment, review: review),
+				  LocalDeploymentView.requestMatchesGrant(request, grant: deployment) else { return nil }
+			return deployment
+		} catch {
+			guard isCurrentConnection(generation: generation, profileID: profileID) else { return nil }
+			lastError = error.localizedDescription
+			return nil
+		}
+	}
+
+	private func localExecutorAccessMatches(review: NornLaunchReview, receipt: NornLaunchReviewReceipt) -> Bool {
+		guard let requester = localExecutorRequester else { return false }
+		return LocalDeploymentView.receiptMatches(review: review, receipt: receipt, requester: requester)
+	}
+
 	func setAppDeployment(app: String, enabled: Bool, context: NornMutationContext) async {
 		guard let client, isValidMutationContext(context, permits: canManageApps) else { return }
 		let generation = context.connectionGeneration; let profileID = context.profileID
@@ -672,6 +868,7 @@ final class NornAppModel {
         stopHostMetricsPolling()
         stopFleetPolling()
         stopDeploymentActivityPolling()
+        stopLaunchHistoryPolling()
         client = nil
         clearConnectionScopedState()
         hostMetrics = nil
@@ -707,6 +904,7 @@ final class NornAppModel {
             startHostMetricsPollingIfNeeded()
             startFleetPollingIfNeeded()
             startDeploymentActivityPollingIfNeeded()
+            startLaunchHistoryPollingIfNeeded()
         } catch is CancellationError {
             return
         } catch {
@@ -746,6 +944,7 @@ final class NornAppModel {
                 startHostMetricsPollingIfNeeded()
                 startFleetPollingIfNeeded()
                 startDeploymentActivityPollingIfNeeded()
+                startLaunchHistoryPollingIfNeeded()
             } catch is CancellationError {
                 return
             } catch {
@@ -757,6 +956,7 @@ final class NornAppModel {
                 stopHostMetricsPolling()
                 stopFleetPolling()
                 stopDeploymentActivityPolling()
+                stopLaunchHistoryPolling()
                 return
             }
         } while shouldRefreshAgain && isCurrentConnection(generation: generation, profileID: profileID)
@@ -1200,10 +1400,14 @@ final class NornAppModel {
         return result
     }
 
+    var fleetLifecycleDirectorySupported: Bool {
+        fleetLifecycleReadSupported && lifecycleDirectoryPermission &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-directory-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleDirectory"] == "/api/v1/fleet/lifecycle/operations"
+    }
+
     func fleetLifecycleDirectory(cursor: String) async throws -> NornFleetLifecycleDirectory {
-        guard let client, connectionState == .online,
-              snapshot.capabilities.features.contains("fleet-lifecycle-directory-v1"),
-              snapshot.capabilities.endpoints["fleetLifecycleDirectory"] == "/api/v1/fleet/lifecycle/operations" else { throw NornClientError.invalidResponse }
+        guard let client, connectionState == .online, fleetLifecycleDirectorySupported else { throw NornClientError.invalidResponse }
         let generation = connectionGeneration
         let profile = selectedProfileID
         let page = try await client.fleetLifecycleDirectory(cursor: cursor)
@@ -1211,9 +1415,51 @@ final class NornAppModel {
         return page
     }
 
+    private var localReviewAuthority: Bool {
+        snapshot.capabilities.mode == "local-review" && snapshot.capabilities.authority == "fleet-only"
+    }
+
+    private var containedLocalPlanningOperator: Bool {
+        guard localReviewAuthority,
+              lifecycleScope("api:read"), lifecycleScope("platform:operate"),
+              let subject = snapshot.capabilities.authenticatedPrincipal?.subject?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !subject.isEmpty else { return false }
+        let features = snapshot.capabilities.features
+        let endpoints = snapshot.capabilities.endpoints
+        return features.contains("fleet-lifecycle-contained-planning-v1") &&
+            features.contains("fleet-lifecycle-plan-selection-v1") &&
+            endpoints["fleetLifecyclePlanSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection" &&
+            features.contains("fleet-lifecycle-plan-verification-v1") &&
+            endpoints["fleetLifecyclePlanVerification"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification" &&
+            features.contains("fleet-lifecycle-approval-challenge-v1") &&
+            endpoints["fleetLifecycleApprovalChallenge"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge"
+    }
+
+    private func lifecycleScope(_ name: String) -> Bool {
+        isServerAuthenticated && snapshot.capabilities.auth.scopes.contains(name) && hasExplicitScope(name)
+    }
+
+    private var lifecycleReader: Bool {
+        if snapshot.capabilities.mode == "local-review" {
+            return localReviewAuthority && lifecycleScope("api:read")
+        }
+        if snapshot.capabilities.isFleetAuthorityOnly && snapshot.capabilities.mode != "normal-fleet" { return false }
+        return lifecycleScope("api:read") || lifecycleScope("admin")
+    }
+
+    private var lifecycleDirectoryPermission: Bool {
+        lifecycleReader && (!localReviewAuthority || lifecycleScope("platform:operate"))
+    }
+
+    var fleetTargetDirectorySupported: Bool {
+        lifecycleDirectoryPermission &&
+        snapshot.capabilities.features.contains("fleet-target-directory-v1") &&
+        snapshot.capabilities.endpoints["fleetTargetDirectory"] == "/api/v1/fleet/targets"
+    }
+
     func fleetTargetDirectory(cursor: String) async throws -> NornFleetTargetDirectory {
-        guard let client, connectionState == .online, snapshot.capabilities.features.contains("fleet-target-directory-v1"),
-              snapshot.capabilities.endpoints["fleetTargetDirectory"] == "/api/v1/fleet/targets" else { throw NornClientError.invalidResponse }
+        guard let client, connectionState == .online, fleetTargetDirectorySupported else { throw NornClientError.invalidResponse }
         let generation = connectionGeneration, profile = selectedProfileID
         let page = try await client.fleetTargetDirectory(cursor: cursor)
         guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
@@ -1221,18 +1467,21 @@ final class NornAppModel {
     }
 
     func fleetRegisteredTarget(id: String) async throws -> NornFleetRegisteredTarget {
-        guard let client, connectionState == .online, snapshot.capabilities.features.contains("fleet-target-directory-v1"),
-              snapshot.capabilities.endpoints["fleetTargetDirectory"] == "/api/v1/fleet/targets" else { throw NornClientError.invalidResponse }
+        guard let client, connectionState == .online, fleetTargetDirectorySupported else { throw NornClientError.invalidResponse }
         let generation = connectionGeneration, profile = selectedProfileID
         let target = try await client.fleetRegisteredTarget(id: id)
         guard isCurrentConnection(generation: generation, profileID: profile) else { throw CancellationError() }
         return target
     }
 
+    var fleetLifecycleReadSupported: Bool {
+        lifecycleReader &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-read-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleOperation"] == "/api/v1/fleet/lifecycle/operations/{operationID}"
+    }
+
     func fleetLifecycleOperation(id: String) async throws -> NornFleetLifecycleRecord {
-        guard let client, connectionState == .online,
-              snapshot.capabilities.features.contains("fleet-lifecycle-read-v1"),
-              snapshot.capabilities.endpoints["fleetLifecycleOperation"] == "/api/v1/fleet/lifecycle/operations/{operationID}" else { throw NornClientError.invalidResponse }
+        guard let client, connectionState == .online, fleetLifecycleReadSupported else { throw NornClientError.invalidResponse }
         let generation = connectionGeneration
         let profile = selectedProfileID
         let record = try await client.fleetLifecycleOperation(id: id)
@@ -1240,8 +1489,41 @@ final class NornAppModel {
         return record
     }
 
+    var containedLifecycleBotRequestSupported: Bool {
+        localReviewAuthority && fleetLifecycleReadSupported && lifecycleScope("platform:operate") &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-contained-bot-request-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleContainedBotRequest"] == "/api/v1/fleet/lifecycle/contained/operations/{operationID}/bot-request"
+    }
+
+    func containedLifecycleBotRequest(operation: NornFleetLifecycleRecord) async throws -> NornContainedBotRequest {
+        guard let client, connectionState == .online, containedLifecycleBotRequestSupported else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let request = try await client.containedLifecycleBotRequest(operation: operation)
+        guard isCurrentConnection(generation: generation, profileID: profile), containedLifecycleBotRequestSupported else { throw CancellationError() }
+        return request
+    }
+
+    var containedLifecycleStartHistorySupported: Bool {
+        localReviewAuthority && fleetLifecycleReadSupported && lifecycleScope("platform:operate") &&
+        snapshot.capabilities.features.contains("fleet-lifecycle-contained-start-history-v1") &&
+        snapshot.capabilities.endpoints["fleetLifecycleContainedStartHistory"] == "/api/v1/fleet/lifecycle/contained/operations/{operationID}/start-history"
+    }
+
+    func containedLifecycleStartHistory(operation: NornFleetLifecycleRecord) async throws -> NornContainedStartHistory {
+        guard let client, connectionState == .online, containedLifecycleStartHistorySupported,
+              NornClient.isApprovedContainedOperation(operation) else { throw NornClientError.invalidResponse }
+        let generation = connectionGeneration, profile = selectedProfileID
+        let history = try await client.containedLifecycleStartHistory(operation: operation)
+        guard isCurrentConnection(generation: generation, profileID: profile),
+              containedLifecycleStartHistorySupported,
+              NornClient.isApprovedContainedOperation(operation), history.matches(operation: operation) else {
+            throw CancellationError()
+        }
+        return history
+    }
+
     var fleetTopologyDirectorySupported: Bool {
-        isServerAuthenticated && hasScope("api:read") && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-directory-v1") &&
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-directory-v1") &&
         snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDirectory"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests"
     }
     func fleetTopologyDirectory(operation: NornFleetLifecycleRecord, cursor: String) async throws -> NornFleetTopologyDirectory {
@@ -1253,7 +1535,7 @@ final class NornAppModel {
     }
 
     var fleetTopologyRequestSupported: Bool {
-        isServerAuthenticated && hasScope("api:read") && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-request-v1") &&
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-request-v1") &&
         snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftRequest"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}"
     }
     var canRequestFleetTopologyDraft: Bool { fleetTopologyRequestSupported && canBindFleetLifecycleRequestActor }
@@ -1274,7 +1556,7 @@ final class NornAppModel {
     }
 
     var fleetTopologyDiagnosticSupported: Bool {
-        isServerAuthenticated && hasScope("api:read") && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-diagnostic-v1") &&
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-diagnostic-v1") &&
         snapshot.capabilities.endpoints["fleetLifecycleTopologyDraftDiagnostic"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic"
     }
 
@@ -1287,7 +1569,7 @@ final class NornAppModel {
     }
 
     var fleetTopologyDraftSupported: Bool {
-        isServerAuthenticated && hasScope("api:read") && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-v1") &&
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-topology-draft-v1") &&
         snapshot.capabilities.endpoints["fleetLifecycleTopologyDraft"] == "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}"
     }
 
@@ -1313,7 +1595,7 @@ final class NornAppModel {
     }
 
     var fleetDraftRevisionPollSupported: Bool {
-        isServerAuthenticated && hasScope("api:read") && snapshot.capabilities.features.contains("fleet-lifecycle-draft-revision-poll-v1") &&
+        !localReviewAuthority && lifecycleReader && snapshot.capabilities.features.contains("fleet-lifecycle-draft-revision-poll-v1") &&
         snapshot.capabilities.endpoints["fleetLifecycleDraftRevisionPoll"] == "/api/v1/fleet/lifecycle/draft-revision-controller/poll"
     }
     func fleetDraftRevisionPoll() async throws -> NornFleetDraftRevisionPoll {
@@ -1346,7 +1628,7 @@ final class NornAppModel {
     }
 
     var canRequestFleetLifecycle: Bool {
-        canPerformOperations && isServerAuthenticated && hasScope("platform:operate") &&
+        !localReviewAuthority && canPerformOperations && isServerAuthenticated && hasScope("platform:operate") &&
         snapshot.capabilities.features.contains("fleet-lifecycle-request-v1") &&
         snapshot.capabilities.endpoints["fleetLifecycleRequest"] == "/api/v1/fleet/lifecycle/requests"
     }
@@ -1415,7 +1697,7 @@ final class NornAppModel {
     }
 
     var canSelectLifecycleApprovalReview:Bool {
-        canPrepareLifecycleApprovalChallenge && snapshot.capabilities.features.contains("fleet-lifecycle-approval-review-v1") && snapshot.capabilities.endpoints["fleetLifecycleApprovalReviewSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-review-selection"
+        !localReviewAuthority && canPrepareLifecycleApprovalChallenge && snapshot.capabilities.features.contains("fleet-lifecycle-approval-review-v1") && snapshot.capabilities.endpoints["fleetLifecycleApprovalReviewSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-review-selection"
     }
     func selectLifecycleApprovalReview(operationID:String,challenge:String,runID:UInt64,replacesID:UInt64,authority:String,context:NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection {
         guard let client,selectedProfile?.baseURL.standardized.absoluteString==authority,isValidMutationContext(context,permits:canSelectLifecycleApprovalReview) else {throw NornClientError.invalidResponse}
@@ -1424,13 +1706,15 @@ final class NornAppModel {
     }
 
     var canPrepareLifecycleApprovalChallenge: Bool {
-        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-approval-challenge-v1") && snapshot.capabilities.endpoints["fleetLifecycleApprovalChallenge"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge"
+        containedLocalPlanningOperator ||
+            (canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-approval-challenge-v1") && snapshot.capabilities.endpoints["fleetLifecycleApprovalChallenge"] == "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge")
     }
     func requestLifecycleApprovalChallenge(operationID: String, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalChallenge {
         guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
               isValidMutationContext(context, permits: canPrepareLifecycleApprovalChallenge) else { throw NornClientError.invalidResponse }
         let value = try await client.requestLifecycleApprovalChallenge(operationID:operationID)
-        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID),
+              canPrepareLifecycleApprovalChallenge else { throw CancellationError() }
         return value
     }
 
@@ -1470,8 +1754,9 @@ final class NornAppModel {
     }
 
     var canSelectLifecyclePlan: Bool {
-        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-plan-selection-v1") &&
-        snapshot.capabilities.endpoints["fleetLifecyclePlanSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection"
+        containedLocalPlanningOperator ||
+            (canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-plan-selection-v1") &&
+             snapshot.capabilities.endpoints["fleetLifecyclePlanSelection"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection")
     }
 
     var canRequestLifecycleExecution: Bool {
@@ -1550,12 +1835,13 @@ final class NornAppModel {
     }
 
     var canRequestLifecyclePlanVerification: Bool {
-        canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-plan-verification-v1") &&
-        snapshot.capabilities.endpoints["fleetLifecyclePlanVerification"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification"
+        containedLocalPlanningOperator ||
+            (canRequestFleetLifecycle && snapshot.capabilities.features.contains("fleet-lifecycle-plan-verification-v1") &&
+             snapshot.capabilities.endpoints["fleetLifecyclePlanVerification"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification")
     }
 
     var canRetryLifecyclePlanVerification: Bool {
-        canRequestLifecyclePlanVerification && snapshot.capabilities.features.contains("fleet-lifecycle-plan-verification-retry-v1") &&
+        !localReviewAuthority && canRequestLifecyclePlanVerification && snapshot.capabilities.features.contains("fleet-lifecycle-plan-verification-retry-v1") &&
         snapshot.capabilities.endpoints["fleetLifecyclePlanVerificationRetry"] == "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification/retry"
     }
 
@@ -1569,17 +1855,21 @@ final class NornAppModel {
 
     func requestLifecyclePlanVerification(operationID: String, runID: UInt64, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification {
         guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              runID > 0, runID <= 9_007_199_254_740_991,
               isValidMutationContext(context, permits: canRequestLifecyclePlanVerification) else { throw NornClientError.invalidResponse }
         let result = try await client.requestLifecyclePlanVerification(operationID: operationID, runID: runID)
-        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID),
+              canRequestLifecyclePlanVerification else { throw CancellationError() }
         return result
     }
 
     func selectLifecyclePlan(operationID: String, runID: UInt64, authority: String, context: NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanSelection {
         guard let client, selectedProfile?.baseURL.standardized.absoluteString == authority,
+              runID > 0, runID <= 9_007_199_254_740_991,
               isValidMutationContext(context, permits: canSelectLifecyclePlan) else { throw NornClientError.invalidResponse }
         let result = try await client.selectLifecyclePlan(operationID: operationID, runID: runID)
-        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else { throw CancellationError() }
+        guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID),
+              canSelectLifecyclePlan else { throw CancellationError() }
         return result
     }
 
@@ -2095,6 +2385,8 @@ final class NornAppModel {
             stopHostMetricsPolling()
             stopFleetPolling()
             stopDeploymentActivityPolling()
+            stopLaunchHistoryPolling()
+            clearLaunchHistoryState()
             client = nil
             clearConnectionScopedState()
             connectionState = .idle
@@ -2140,6 +2432,8 @@ final class NornAppModel {
         stopHostMetricsPolling()
         stopFleetPolling()
         stopDeploymentActivityPolling()
+        stopLaunchHistoryPolling()
+        if previousID != id { clearLaunchHistoryState() }
         client = nil
         clearConnectionScopedState()
         stopOverviewUpdating()
@@ -2377,6 +2671,101 @@ final class NornAppModel {
         }
     }
 
+    func setLaunchHistoryVisible(_ isVisible: Bool, profileID: UUID?) {
+        guard profileID == selectedProfileID else { return }
+        isLaunchHistoryVisible = isVisible
+        if isVisible {
+            startLaunchHistoryPollingIfNeeded()
+        } else {
+            stopLaunchHistoryPolling()
+        }
+    }
+
+    func openLaunchReview(_ reviewID: String, isInbox: Bool) {
+        guard !reviewID.isEmpty, !isInbox || canReviewLaunchInbox else { return }
+        selectedLaunchReviewID = reviewID
+        isSelectedLaunchReviewInbox = isInbox
+        isShowingCreateApp = true
+    }
+
+    func beginCreatingApp() {
+        selectedLaunchReviewID = nil
+        isSelectedLaunchReviewInbox = false
+        isShowingCreateApp = true
+    }
+
+    func refreshLaunchHistory() async {
+        guard let client, isLaunchHistoryVisible, connectionState == .online,
+              canReadLaunchHistory, launchHistoryRequestID == nil else { return }
+        let generation = connectionGeneration
+        let profileID = selectedProfileID
+        let requestID = UUID()
+        launchHistoryRequestID = requestID
+        isLaunchHistoryRefreshing = true
+        defer {
+            if launchHistoryRequestID == requestID {
+                launchHistoryRequestID = nil
+                isLaunchHistoryRefreshing = false
+            }
+        }
+
+        async let historyResult = captureLaunchHistoryValue { try await client.launchHistory(inbox: false) }
+        async let inboxResult: NornLaunchHistoryRefreshValue = canReviewLaunchInbox
+            ? captureLaunchHistoryValue { try await client.launchHistory(inbox: true) }
+            : .value([])
+        let (history, inbox) = await (historyResult, inboxResult)
+        guard !Task.isCancelled, isLaunchHistoryVisible,
+              launchHistoryRequestID == requestID,
+              isCurrentConnection(generation: generation, profileID: profileID) else { return }
+
+        var failures: [String] = []
+        switch history {
+        case let .value(reviews): launchHistory = reviews
+        case let .failure(unavailable): failures.append(launchHistoryFailureMessage(unavailable: unavailable, label: "Review history"))
+        }
+        switch inbox {
+        case let .value(reviews): launchInbox = reviews
+        case let .failure(unavailable): failures.append(launchHistoryFailureMessage(unavailable: unavailable, label: "Reviewer inbox"))
+        }
+        launchHistoryError = failures.isEmpty ? nil : failures.joined(separator: " ")
+    }
+
+    private func launchHistoryFailureMessage(unavailable: Bool, label: String) -> String {
+        if unavailable {
+            return "\(label) is unavailable on this server."
+        }
+        return "\(label) could not refresh. Showing the last available information."
+    }
+
+    private func startLaunchHistoryPollingIfNeeded() {
+        guard isLaunchHistoryVisible, !isFixtureMode, connectionState == .online,
+              canReadLaunchHistory, client != nil, launchHistoryTask == nil else { return }
+        launchHistoryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isLaunchHistoryVisible else { return }
+                await self.refreshLaunchHistory()
+                do { try await Task.sleep(for: .seconds(15)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func stopLaunchHistoryPolling() {
+        launchHistoryTask?.cancel()
+        launchHistoryTask = nil
+        launchHistoryRequestID = nil
+        isLaunchHistoryRefreshing = false
+    }
+
+    private func clearLaunchHistoryState() {
+        launchHistory = []
+        launchInbox = []
+        launchHistoryError = nil
+        selectedLaunchReviewID = nil
+        isSelectedLaunchReviewInbox = false
+        isShowingCreateApp = false
+    }
+
     func selectDeployment(id: String?) {
         selectedDeploymentID = id
         deploymentStepTask?.cancel()
@@ -2604,6 +2993,7 @@ final class NornAppModel {
                     self.stopHostMetricsPolling()
                     self.stopFleetPolling()
                     self.stopDeploymentActivityPolling()
+                    self.stopLaunchHistoryPolling()
                 } catch is CancellationError {
                     return
                 } catch {
@@ -2614,6 +3004,7 @@ final class NornAppModel {
                     self.stopHostMetricsPolling()
                     self.stopFleetPolling()
                     self.stopDeploymentActivityPolling()
+                    self.stopLaunchHistoryPolling()
                 }
 
                 retry += 1
@@ -2629,6 +3020,7 @@ final class NornAppModel {
                     self.startHostMetricsPollingIfNeeded()
                     self.startFleetPollingIfNeeded()
                     self.startDeploymentActivityPollingIfNeeded()
+                    self.startLaunchHistoryPollingIfNeeded()
                     retry = 0
                 } catch is CancellationError {
                     return
@@ -2640,6 +3032,7 @@ final class NornAppModel {
                     self.stopHostMetricsPolling()
                     self.stopFleetPolling()
                     self.stopDeploymentActivityPolling()
+                    self.stopLaunchHistoryPolling()
                 }
             }
         }
@@ -2790,6 +3183,11 @@ final class NornAppModel {
         guard canPerformOperations else { return false }
         return snapshot.capabilities.grantedScopes.contains(scope)
             || snapshot.capabilities.grantedScopes.contains("admin")
+    }
+
+    private func hasExplicitScope(_ scope: String) -> Bool {
+        guard canPerformOperations else { return false }
+        return snapshot.capabilities.grantedScopes.contains(scope)
     }
 
     private func mayQueue(_ request: NornMaintenanceRequest) -> Bool {

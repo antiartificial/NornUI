@@ -973,6 +973,24 @@ actor NornClient: NornClientProtocol {
             guard let challenge=record.approvalChallenge else {throw NornClientError.invalidResponse}
             try validateApprovalReviewSelection(selection,operationID:record.id,targetID:record.targetId,challenge:challenge.bindingSha256)
         }
+        if let denial = record.approvalDenial {
+            let evidence = denial.evidence
+            guard let target = record.approvalChallenge?.binding.target, denial.matches(target),
+                  let selection = record.approvalReviewSelection, record.phase == "planned",
+                  record.approvalReview == nil, record.executionRequest == nil,
+                  record.reservationObservation == nil, record.admissionObservation == nil, record.effectStart == nil,
+                  denial.schemaVersion == "norn.fleet-lifecycle-approval-denial/v1",
+                  denial.operationId == record.id, denial.targetId == record.targetId,
+                  !denial.authorizesApply, !denial.releasesFence, evidence.decision == "deny",
+                  evidence.sourceCommit == record.sourceCommit, evidence.challengeSha256 == selection.challengeSha256,
+                  evidence.reviewRunId == selection.reviewRunId, evidence.requestRunId != evidence.reviewRunId,
+                  (1...9007199254740991).contains(evidence.requestRunId),
+                  evidence.repositoryId == 1344250967, evidence.environmentId == 24542354162, evidence.reviewerId == 3674118,
+                  evidence.workflowSha256 == "95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7",
+                  evidence.transcriptSha256.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil,
+                  Self.lifecycleUTCInstant(evidence.observedAt) != nil, Self.lifecycleUTCInstant(denial.recordedAt) != nil
+            else { throw NornClientError.invalidResponse }
+        }
         if let review=record.approvalReview {
             guard let selection=record.approvalReviewSelection,review.challengeSha256==selection.challengeSha256,review.reviewRunId==selection.reviewRunId,
                   review.githubRunUrl=="https://github.com/antiartificial/norn-fleet/actions/runs/\(selection.reviewRunId)",!review.observedAt.isEmpty,!review.recordedAt.isEmpty,
@@ -1037,8 +1055,36 @@ actor NornClient: NornClientProtocol {
                   !handoff.observedAt.isEmpty, !handoff.recordedAt.isEmpty, handoff.writerGeneration == backend.writerGeneration,
                   handoff.backendFenceHeldAtObservation, !handoff.authorizesRelease, !handoff.authorizesApply else { throw NornClientError.invalidResponse }
         }
+        if let observation = record.workloadObservation {
+            let digestPattern = #"^[0-9a-f]{64}\z"#
+            guard [record.plan?.digest, observation.planDigest, observation.postStateSha256,
+                   observation.terminalEvidenceSha256, observation.contractSha256,
+                   observation.observationSha256, observation.nonceSha256,
+                   observation.responseSha256].allSatisfy({ $0?.range(of: digestPattern, options: .regularExpression) != nil }),
+                  ["install", "change"].contains(record.action),
+                  record.effectStart?.status == "scope_verified",
+                  let terminal = record.scopedTerminalObservation,
+                  terminal.workloadReadiness == "not_checked",
+                  observation.schemaVersion == "norn.fleet-lifecycle-workload-observation/v1",
+                  observation.operationId == record.id,
+                  observation.targetId == record.targetId,
+                  observation.planDigest == record.plan?.digest,
+                  observation.postStateSha256 == terminal.postStateSha256,
+                  observation.terminalEvidenceSha256 == terminal.terminalEvidenceSha256,
+                  observation.applicationRequestVerified,
+                  !observation.currentReadinessEstablished,
+                  !observation.authorizesApply,
+                  !observation.releasesFence,
+                  let terminalRecordedAt = lifecycleUTCInstant(terminal.recordedAt),
+                  let observedAt = lifecycleUTCInstant(observation.observedAt),
+                  let recordedAt = lifecycleUTCInstant(observation.recordedAt),
+                  terminalRecordedAt <= observedAt,
+                  observedAt <= recordedAt,
+                  recordedAt - observedAt <= .seconds(120)
+            else { throw NornClientError.invalidResponse }
+        }
         guard let start = record.effectStart else {
-            if record.terminalObservation != nil || record.scopedTerminalObservation != nil { throw NornClientError.invalidResponse }
+            if record.terminalObservation != nil || record.scopedTerminalObservation != nil || record.workloadObservation != nil { throw NornClientError.invalidResponse }
             return
         }
         guard !start.recordedAt.isEmpty, start.fenceGeneration > 0, start.authorityEpoch > 0 else { throw NornClientError.invalidResponse }
@@ -1062,7 +1108,7 @@ actor NornClient: NornClientProtocol {
                       first != second else { throw NornClientError.invalidResponse }
             }
             if let report = terminal.contractReport {
-                let digestPattern = "^[0-9a-f]{64}$"
+                let digestPattern = #"^[0-9a-f]{64}\z"#
                 guard report.status == "reported_passed", report.planJsonSha256.range(of: digestPattern, options: .regularExpression) != nil,
                       report.planJsonSha256 == record.approvalRequest?.binding.planJSONSHA256,
                       report.postStateSha256.range(of: digestPattern, options: .regularExpression) != nil,
@@ -1072,10 +1118,89 @@ actor NornClient: NornClientProtocol {
         }
     }
 
+    // Date alone rounds away sub-microsecond differences at the freshness boundary.
+    private nonisolated static func lifecycleUTCInstant(_ value: String) -> Duration? {
+        guard value.range(
+            of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z\z"#,
+            options: .regularExpression
+        ) != nil else { return nil }
+        let whole = String(value.prefix(19)) + "Z"
+        let parser = ISO8601DateFormatter()
+        guard let date = parser.date(from: whole), parser.string(from: date) == whole else { return nil }
+        let digits = value.dropFirst(20).dropLast()
+        guard let nanos = Int64(digits + String(repeating: "0", count: 9 - digits.count)) else { return nil }
+        return .seconds(Int64(date.timeIntervalSince1970)) + .nanoseconds(nanos)
+    }
+
 	func fleetPlans() async throws -> [NornOperation] {
 		let result: NornFleetPlanList = try await get("api/v1/fleet/plans")
 		return result.plans
 	}
+
+    func containedLifecycleBotRequest(operation: NornFleetLifecycleRecord) async throws -> NornContainedBotRequest {
+        guard Self.isContainedQualification(operation), let challenge = operation.approvalChallenge else {
+            throw NornClientError.invalidResponse
+        }
+        let (data, truncated) = try await performBoundedData(
+            path: "api/v1/fleet/lifecycle/contained/operations/\(operation.id.pathComponentEncoded)/bot-request",
+            maximumBytes: 4096
+        )
+        guard !truncated, NornContainedBotRequest.exactShape(data),
+              let value = try? JSONDecoder().decode(NornContainedBotRequest.self, from: data) else {
+            throw NornClientError.invalidResponse
+        }
+        let safe = UInt64(9_007_199_254_740_991)
+        guard value.operationId == operation.id, value.targetId == operation.targetId,
+              value.challengeSha256 == challenge.bindingSha256,
+              (1...safe).contains(value.requestRunId), (1...safe).contains(value.observedUnixMicros),
+              value.challengeSha256.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil,
+              value.signature.range(of: #"^[0-9a-f]{128}\z"#, options: .regularExpression) != nil else {
+            throw NornClientError.invalidResponse
+        }
+        return value
+    }
+
+    func containedLifecycleStartHistory(operation: NornFleetLifecycleRecord) async throws -> NornContainedStartHistory {
+        guard Self.isApprovedContainedOperation(operation) else { throw NornClientError.invalidResponse }
+        let (data, truncated) = try await performBoundedData(
+            path: "api/v1/fleet/lifecycle/contained/operations/\(operation.id.pathComponentEncoded)/start-history",
+            maximumBytes: 32_768
+        )
+        guard !truncated, NornContainedStartHistory.exactShape(data),
+              let value = try? Self.decoder.decode(NornContainedStartHistory.self, from: data),
+              value.matches(operation: operation) else { throw NornClientError.invalidResponse }
+        return value
+    }
+
+    nonisolated static func isContainedQualification(_ operation: NornFleetLifecycleRecord) -> Bool {
+        guard operation.action == "install", operation.phase == "planned", operation.approvalReviewSelection == nil, operation.approvalDenial == nil, operation.effectStart == nil,
+              let challenge = operation.approvalChallenge,
+              challenge.binding.operationId == operation.id, challenge.binding.targetId == operation.targetId,
+              challenge.binding.action == "install", challenge.binding.target.provider == "none",
+              challenge.binding.target.providerAccount == "isolated-loopback",
+              challenge.binding.target.stateBackend.range(
+                of: #"^contained://qualification/[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z"#,
+                options: .regularExpression
+              ) != nil,
+              challenge.bindingSha256.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil else { return false }
+        return true
+    }
+
+    nonisolated static func isApprovedContainedOperation(_ operation: NornFleetLifecycleRecord) -> Bool {
+        guard operation.action == "install", operation.approvalDenial == nil,
+              let challenge = operation.approvalChallenge, let review = operation.approvalReview,
+              challenge.binding.operationId == operation.id, challenge.binding.targetId == operation.targetId,
+              challenge.binding.action == operation.action, challenge.binding.sourceCommit == operation.sourceCommit,
+              challenge.binding.target.provider == "none",
+              challenge.binding.target.providerAccount == "isolated-loopback",
+              challenge.binding.target.stateBackend.range(
+                of: #"^contained://qualification/[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z"#,
+                options: .regularExpression
+              ) != nil,
+              review.challengeSha256 == challenge.bindingSha256,
+              review.requiresFreshStateVerification, !review.authorizesApply else { return false }
+        return true
+    }
 
 	func planFleetCapacity(pool: String, request: NornFleetPlanRequest, idempotencyKey: String) async throws -> NornOperation {
 		let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1175,6 +1300,93 @@ actor NornClient: NornClientProtocol {
 
 	func createApp(_ request: NornCreateAppRequest) async throws -> NornAppMutationReceipt {
 		try await perform(path: "api/v1/apps", method: "POST", body: Self.encoder.encode(request))
+	}
+
+	func createLaunchReview(_ request: NornLaunchReviewRequest) async throws -> NornLaunchReview {
+		let response: NornLaunchReview = try await perform(
+			path: "api/v1/launch/reviews",
+			method: "POST",
+			body: Self.encoder.encode(request)
+		)
+		return try Self.validatedLaunchReview(response)
+	}
+
+	func launchHistory(inbox: Bool) async throws -> [NornLaunchSummary] {
+		let path = inbox ? "api/v1/launch/inbox" : "api/v1/launch/reviews"
+		let response: NornLaunchSummaryList = try await get(path)
+		return try Self.validatedLaunchHistory(response.reviews, inbox: inbox)
+	}
+
+	func launchReview(id: String) async throws -> NornLaunchReview {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchReview = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)")
+		return try Self.validatedLaunchReview(response)
+	}
+
+	func launchReviewStatus(id: String) async throws -> NornLaunchReviewStatusLookup {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		do {
+			let response: NornLaunchReviewReceipt = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/status")
+			return .receipt(try Self.validatedLaunchReceipt(response, reviewID: value))
+		} catch let NornClientError.http(status, _, _) where status == 404 {
+			return .missing
+		}
+	}
+
+	func launchReviewRehearsal(id: String) async throws -> NornLaunchRehearsal {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		let response: NornLaunchRehearsal = try await get("api/v1/launch/reviews/\(value.pathComponentEncoded)/rehearsals")
+		return try Self.validatedLaunchRehearsal(response, reviewID: value)
+	}
+
+	func performLaunchReviewAction(
+		id: String,
+		request: NornLaunchReviewActionRequest,
+		idempotencyKey: String
+	) async throws -> NornLaunchReviewReceipt {
+		let value = id.trimmingCharacters(in: .whitespacesAndNewlines)
+		let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		guard !key.isEmpty, key.count <= 200 else { throw NornClientError.invalidIdempotencyKey }
+		let response: NornLaunchReviewReceipt = try await perform(
+			path: "api/v1/launch/reviews/\(value.pathComponentEncoded)/actions",
+			method: "POST",
+			body: Self.encoder.encode(request),
+			idempotencyKey: key
+		)
+		return try Self.validatedLaunchReceipt(response, reviewID: value, digest: request.digest)
+	}
+
+	func localDeployment(reviewID: String) async throws -> NornLocalDeployment {
+		guard Self.isLowerHex(reviewID, count: 32) else { throw NornClientError.invalidResponse }
+		let response: NornLocalDeployment = try await localDeploymentResponse(
+			path: "api/v1/launch/reviews/\(reviewID)/deployment",
+			method: "GET"
+		)
+		return try Self.validatedLocalDeployment(response, reviewID: reviewID)
+	}
+
+	func performLocalDeployment(
+		reviewID: String,
+		request: NornLocalDeploymentRequest,
+		idempotencyKey: String
+	) async throws -> NornLocalDeployment {
+		let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard Self.isLowerHex(reviewID, count: 32),
+			  Self.validLocalDeploymentRequest(request) else {
+			throw NornClientError.invalidResponse
+		}
+		guard !key.isEmpty, key.count <= 200 else { throw NornClientError.invalidIdempotencyKey }
+		let response: NornLocalDeployment = try await localDeploymentResponse(
+			path: "api/v1/launch/reviews/\(reviewID)/deployment",
+			method: "POST",
+			body: Self.encoder.encode(request),
+			idempotencyKey: key
+		)
+		return try Self.validatedLocalDeployment(response, reviewID: reviewID, request: request)
 	}
 
 	func setAppDeployment(app: String, enabled: Bool) async throws -> NornAppMutationReceipt {
@@ -1393,6 +1605,42 @@ actor NornClient: NornClientProtocol {
         )
     }
 
+	private func localDeploymentResponse<Value: Decodable>(
+		path: String,
+		method: String,
+		body: Data? = nil,
+		idempotencyKey: String? = nil
+	) async throws -> Value {
+		do {
+			return try await perform(
+				path: path,
+				method: method,
+				body: body,
+				idempotencyKey: idempotencyKey
+			)
+		} catch let error as NornClientError {
+			switch error {
+			case .decoding:
+				throw NornClientError.invalidResponse
+			case let .http(status, _, requestID):
+				let message: String?
+				switch status {
+				case 404:
+					message = "No local deployment grant is available."
+				case 409:
+					message = "The local deployment is held or conflicts with current state."
+				case 503:
+					message = "The local deployment executor is unavailable."
+				default:
+					message = nil
+				}
+				throw NornClientError.http(status: status, message: message, requestID: requestID)
+			default:
+				throw error
+			}
+		}
+	}
+
     private func perform<Value: Decodable>(
         url: URL,
         method: String,
@@ -1556,6 +1804,211 @@ actor NornClient: NornClientProtocol {
         decoder.dateDecodingStrategy = .nornISO8601
         return decoder
     }()
+
+	private nonisolated static func validatedLaunchReview(_ review: NornLaunchReview) throws -> NornLaunchReview {
+		guard !review.id.isEmpty,
+			  !review.digest.isEmpty,
+			  review.scenario.version == "norn.launch/v1",
+			  let revision = review.scenario.plan.intent.revision,
+			  !revision.isEmpty else {
+			throw NornClientError.invalidResponse
+		}
+		return review
+	}
+
+	private nonisolated static func validatedLaunchHistory(
+		_ reviews: [NornLaunchSummary],
+		inbox: Bool
+	) throws -> [NornLaunchSummary] {
+		let statuses = ["draft", "pending", "approved", "rejected", "cancelled", "rehearsed", "unavailable"]
+		let rehearsalStatuses = ["verified", "rolled-back", "blocked", "interrupted"]
+		var reviewIDs = Set<String>()
+		var previousUpdate: Date?
+
+		guard reviews.count <= 100 else { throw NornClientError.invalidResponse }
+		for review in reviews {
+			guard !review.reviewId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  !review.app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  !review.environment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  !review.revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+				  statuses.contains(review.status),
+				  !inbox || review.status == "pending",
+				  reviewIDs.insert(review.reviewId).inserted,
+				  [review.requester, review.operationId, review.activeRevision]
+					.allSatisfy({ $0.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true }),
+				  review.rehearsalStatus.map(rehearsalStatuses.contains) ?? true,
+				  review.observedAt.map(validLaunchTime) ?? true else {
+				throw NornClientError.invalidResponse
+			}
+
+			if let updatedAt = review.updatedAt {
+				guard validLaunchTime(updatedAt),
+					  let update = launchDate(updatedAt),
+					  !inbox || (previousUpdate.map({ $0 >= update }) ?? true) else {
+					throw NornClientError.invalidResponse
+				}
+				previousUpdate = update
+			}
+		}
+		return reviews
+	}
+
+	private nonisolated static func validLaunchTime(_ value: String) -> Bool {
+		launchDate(value) != nil
+	}
+
+	private nonisolated static func launchDate(_ value: String) -> Date? {
+        let parser = ISO8601DateFormatter()
+		if let date = parser.date(from: value) { return date }
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+		return parser.date(from: value)
+    }
+
+    private nonisolated static func validatedLaunchReceipt(
+		_ receipt: NornLaunchReviewReceipt,
+		reviewID: String,
+		digest: String? = nil
+	) throws -> NornLaunchReviewReceipt {
+		guard receipt.reviewId == reviewID,
+			  digest.map({ receipt.digest == $0 }) ?? !receipt.digest.isEmpty,
+			  !receipt.requester.isEmpty,
+			  receipt.status != .rehearsed || !(receipt.operationId ?? "").isEmpty,
+			  validLaunchTime(receipt.updatedAt) else {
+			throw NornClientError.invalidResponse
+		}
+		return receipt
+	}
+
+	private nonisolated static func validatedLaunchRehearsal(
+		_ rehearsal: NornLaunchRehearsal,
+		reviewID: String
+	) throws -> NornLaunchRehearsal {
+		guard rehearsal.reviewId == reviewID,
+			  !rehearsal.operationId.isEmpty,
+			  !rehearsal.revision.isEmpty,
+			  (!rehearsal.activeRevision.isEmpty || rehearsal.status == .blocked || rehearsal.status == .interrupted),
+			  !rehearsal.verification.status.isEmpty,
+			  validLaunchTime(rehearsal.updatedAt),
+			  rehearsal.observations.allSatisfy({ observation in
+				  !observation.name.isEmpty
+					  && !observation.revision.isEmpty
+					  && validLaunchTime(observation.observedAt)
+			  }) else {
+			throw NornClientError.invalidResponse
+		}
+		return rehearsal
+	}
+
+	private nonisolated static func validLocalDeploymentRequest(_ request: NornLocalDeploymentRequest) -> Bool {
+		["deploy", "recover"].contains(request.action)
+			&& isSHA256(request.digest)
+			&& isLowerHex(request.revision, count: 40)
+			&& isSHA256(request.artifact)
+			&& request.target == "local-guest"
+	}
+
+	private nonisolated static func validatedLocalDeployment(
+		_ deployment: NornLocalDeployment,
+		reviewID: String,
+		request: NornLocalDeploymentRequest? = nil
+	) throws -> NornLocalDeployment {
+		let statuses = ["ready", "running", "verified", "rolled-back", "blocked", "attention", "interrupted"]
+		let deployBlockingReasons = ["inventory_clock_skew", "inventory_unavailable", "admission_hold"]
+		guard deployment.reviewId == reviewID,
+			  isSHA256(deployment.digest),
+			  isLowerHex(deployment.revision, count: 40),
+			  isSHA256(deployment.artifact),
+			  deployment.target == "local-guest",
+			  statuses.contains(deployment.status),
+			  !deployment.operationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+			  deployment.activeRevision.isEmpty || isLowerHex(deployment.activeRevision, count: 40),
+			  deployment.observedAt.isEmpty || validUTCDateTime(deployment.observedAt),
+			  deployment.reason.isEmpty || isSafeReason(deployment.reason),
+			  !deployBlockingReasons.contains(deployment.reason) || !deployment.canDeploy,
+			  validLocalDeploymentTimeline(deployment.timeline),
+			  validLocalDeploymentDiagnostics(deployment.diagnostics),
+			  request.map({ deployment.digest == $0.digest
+				  && deployment.revision == $0.revision
+				  && deployment.artifact == $0.artifact
+				  && deployment.target == $0.target }) ?? true else {
+			throw NornClientError.invalidResponse
+		}
+		return deployment
+	}
+
+	private nonisolated static func validLocalDeploymentDiagnostics(_ diagnostics: NornLocalDeployment.Diagnostics?) -> Bool {
+		guard let diagnostics else { return true }
+		return ["healthy", "unhealthy", "unknown", "idle"].contains(diagnostics.health)
+			&& validUTCDateTime(diagnostics.checkedAt)
+			&& ["manual", "enabled", "paused", "unknown"].contains(diagnostics.repair)
+			&& ["none", "verified", "rollback", "attention", "blocked", "unhealthy", "repair-paused", "unavailable"].contains(diagnostics.alert)
+	}
+
+	private nonisolated static func validLocalDeploymentTimeline(_ timeline: [NornLocalDeployment.Event]?) -> Bool {
+		guard let timeline else { return true }
+		let stages = ["starting", "verifying", "promoting", "verified", "rolled-back", "blocked", "attention", "interrupted"]
+		guard timeline.count <= 32,
+			  timeline.allSatisfy({ event in
+				  isSafeOperationID(event.operationId)
+					  && stages.contains(event.stage)
+					  && validUTCDateTime(event.observedAt)
+					  && (event.reason.isEmpty || isSafeReason(event.reason))
+			  }) else { return false }
+		return zip(timeline, timeline.dropFirst()).allSatisfy { newer, older in
+			guard let newerDate = utcDate(newer.observedAt),
+				  let olderDate = utcDate(older.observedAt) else { return false }
+			return newerDate >= olderDate
+		}
+	}
+
+	private nonisolated static func isSafeOperationID(_ value: String) -> Bool {
+		let bytes = Array(value.utf8)
+		return !bytes.isEmpty && bytes.count <= 128 && bytes.allSatisfy { byte in
+			(byte >= 48 && byte <= 57)
+				|| (byte >= 65 && byte <= 90)
+				|| (byte >= 97 && byte <= 122)
+				|| byte == 46
+				|| byte == 58
+				|| byte == 95
+				|| byte == 45
+		}
+	}
+
+	private nonisolated static func isSHA256(_ value: String) -> Bool {
+		value.hasPrefix("sha256:") && isLowerHex(String(value.dropFirst(7)), count: 64)
+	}
+
+	private nonisolated static func isLowerHex(_ value: String, count: Int) -> Bool {
+		value.utf8.count == count && value.utf8.allSatisfy { byte in
+			(byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+		}
+	}
+
+	private nonisolated static func validUTCDateTime(_ value: String) -> Bool {
+		utcDate(value) != nil
+	}
+
+	private nonisolated static func utcDate(_ value: String) -> Date? {
+		guard value.hasSuffix("Z") else { return nil }
+		let parser = ISO8601DateFormatter()
+		if let date = parser.date(from: value) { return date }
+		parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+		return parser.date(from: value)
+	}
+
+	private nonisolated static func isSafeReason(_ value: String) -> Bool {
+		let bytes = Array(value.utf8)
+		guard !bytes.isEmpty, bytes.count <= 100,
+			  bytes[0] >= 97, bytes[0] <= 122,
+			  let last = bytes.last,
+			  (last >= 97 && last <= 122) || (last >= 48 && last <= 57) else { return false }
+		return bytes.allSatisfy { byte in
+			(byte >= 97 && byte <= 122)
+				|| (byte >= 48 && byte <= 57)
+				|| byte == 45
+				|| byte == 95
+		}
+	}
 
     private nonisolated static func httpError(response: HTTPURLResponse, body: Data) -> NornClientError {
         let message = (try? decoder.decode(ErrorPayload.self, from: body))?.error

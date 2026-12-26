@@ -89,6 +89,36 @@ nonisolated struct NornFleetLifecycleRequestActor: Decodable, Sendable {
     }
 }
 
+@propertyWrapper
+nonisolated struct NornRejectExplicitNull<Value: Decodable & Sendable>: Decodable, Sendable {
+    let wrappedValue: Value?
+
+    nonisolated init() {
+        wrappedValue = nil
+    }
+
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard !container.decodeNil() else {
+            throw DecodingError.valueNotFound(
+                Value.self,
+                .init(codingPath: decoder.codingPath, debugDescription: "Explicit null is not allowed")
+            )
+        }
+        wrappedValue = try container.decode(Value.self)
+    }
+}
+
+extension KeyedDecodingContainer {
+    nonisolated func decode<Value>(
+        _ type: NornRejectExplicitNull<Value>.Type,
+        forKey key: Key
+    ) throws -> NornRejectExplicitNull<Value> where Value: Decodable & Sendable {
+        guard contains(key) else { return NornRejectExplicitNull() }
+        return try NornRejectExplicitNull(from: superDecoder(forKey: key))
+    }
+}
+
 nonisolated struct NornFleetLifecycleRecord: Decodable, Sendable {
     nonisolated struct Progress: Decodable, Sendable {
         let schemaVersion: String; let code: String; let message: String; let authorizesApply: Bool; let releasesFence: Bool
@@ -176,6 +206,68 @@ nonisolated struct NornFleetLifecycleRecord: Decodable, Sendable {
         let terminalEvidenceSha256: String
         let workloadReadiness: String
         let releasesFence: Bool
+    }
+    nonisolated struct WorkloadObservation: Decodable, Sendable {
+        let schemaVersion: String
+        let operationId: String
+        let targetId: String
+        let planDigest: String
+        let postStateSha256: String
+        let terminalEvidenceSha256: String
+        let contractSha256: String
+        let observationSha256: String
+        let nonceSha256: String
+        let responseSha256: String
+        let observedAt: String
+        let recordedAt: String
+        let applicationRequestVerified: Bool
+        let currentReadinessEstablished: Bool
+        let authorizesApply: Bool
+        let releasesFence: Bool
+
+        private nonisolated struct Field: CodingKey, Hashable {
+            let stringValue: String
+            let intValue: Int? = nil
+
+            init?(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { return nil }
+        }
+
+        nonisolated init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: Field.self)
+            let expected = Set([
+                "schemaVersion", "operationId", "targetId", "planDigest",
+                "postStateSha256", "terminalEvidenceSha256", "contractSha256",
+                "observationSha256", "nonceSha256", "responseSha256", "observedAt",
+                "recordedAt", "applicationRequestVerified", "currentReadinessEstablished",
+                "authorizesApply", "releasesFence"
+            ])
+            let actual = Set(container.allKeys.map(\.stringValue))
+            guard actual == expected else {
+                throw DecodingError.dataCorrupted(.init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Workload observation must contain exactly the required fields"
+                ))
+            }
+
+            func field(_ name: String) -> Field { Field(stringValue: name)! }
+            schemaVersion = try container.decode(String.self, forKey: field("schemaVersion"))
+            operationId = try container.decode(String.self, forKey: field("operationId"))
+            targetId = try container.decode(String.self, forKey: field("targetId"))
+            planDigest = try container.decode(String.self, forKey: field("planDigest"))
+            postStateSha256 = try container.decode(String.self, forKey: field("postStateSha256"))
+            terminalEvidenceSha256 = try container.decode(String.self, forKey: field("terminalEvidenceSha256"))
+            contractSha256 = try container.decode(String.self, forKey: field("contractSha256"))
+            observationSha256 = try container.decode(String.self, forKey: field("observationSha256"))
+            nonceSha256 = try container.decode(String.self, forKey: field("nonceSha256"))
+            responseSha256 = try container.decode(String.self, forKey: field("responseSha256"))
+            observedAt = try container.decode(String.self, forKey: field("observedAt"))
+            recordedAt = try container.decode(String.self, forKey: field("recordedAt"))
+            applicationRequestVerified = try container.decode(Bool.self, forKey: field("applicationRequestVerified"))
+            currentReadinessEstablished = try container.decode(Bool.self, forKey: field("currentReadinessEstablished"))
+            authorizesApply = try container.decode(Bool.self, forKey: field("authorizesApply"))
+            releasesFence = try container.decode(Bool.self, forKey: field("releasesFence"))
+        }
     }
     nonisolated struct ReservationObservation: Decodable, Sendable {
         let status: String
@@ -457,6 +549,68 @@ nonisolated struct NornFleetLifecycleRecord: Decodable, Sendable {
         let teardownOverlaySha256: String?
         let state: State
     }
+    nonisolated struct ApprovalDenial: Decodable, Sendable {
+        nonisolated struct Evidence: Decodable, Sendable {
+            let decision, challengeSha256, workflowSha256, sourceCommit, transcriptSha256, observedAt: String
+            let reviewRunId, requestRunId, repositoryId, environmentId, reviewerId: UInt64
+        }
+        let schemaVersion, operationId, targetId, recordedAt: String
+        let evidence: Evidence
+        let authorizesApply, releasesFence: Bool
+        let containedAttestation: String?
+
+        private nonisolated struct Field: CodingKey, Hashable {
+            let stringValue: String
+            let intValue: Int? = nil
+
+            init?(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { return nil }
+        }
+
+        nonisolated init(from decoder: Decoder) throws {
+            func key(_ name: String) -> Field { Field(stringValue: name)! }
+            let box = try decoder.container(keyedBy: Field.self)
+            let proof = try box.nestedContainer(keyedBy: Field.self, forKey: key("evidence"))
+            let required: Set<String> = ["schemaVersion", "operationId", "targetId", "recordedAt",
+                                         "evidence", "authorizesApply", "releasesFence"]
+            let evidenceFields: Set<String> = ["decision", "challengeSha256", "workflowSha256", "sourceCommit",
+                "transcriptSha256", "observedAt", "reviewRunId", "requestRunId", "repositoryId", "environmentId", "reviewerId"]
+            let fields = Set(box.allKeys.map(\.stringValue))
+            guard fields == required || fields == required.union(["containedAttestation"]),
+                  Set(proof.allKeys.map(\.stringValue)) == evidenceFields else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                    debugDescription: "Unexpected approval denial or evidence fields"))
+            }
+            schemaVersion = try box.decode(String.self, forKey: key("schemaVersion"))
+            operationId = try box.decode(String.self, forKey: key("operationId"))
+            targetId = try box.decode(String.self, forKey: key("targetId"))
+            recordedAt = try box.decode(String.self, forKey: key("recordedAt"))
+            evidence = try box.decode(Evidence.self, forKey: key("evidence"))
+            authorizesApply = try box.decode(Bool.self, forKey: key("authorizesApply"))
+            releasesFence = try box.decode(Bool.self, forKey: key("releasesFence"))
+            let attestation = key("containedAttestation")
+            containedAttestation = box.contains(attestation) ? try box.decode(String.self, forKey: attestation) : nil
+        }
+
+        // The server verifies the signature. Check the returned envelope against the selected request and target.
+        func matches(_ target: ApprovalChallenge.Binding.Target) -> Bool {
+            guard target.provider == "none" || target.stateBackend.hasPrefix("contained:") else {
+                return containedAttestation == nil
+            }
+            guard target.provider == "none", target.providerAccount == "isolated-loopback",
+                  target.stateBackend != "contained://qualification/\(operationId)",
+                  target.stateBackend.range(
+                    of: #"^contained://qualification/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z"#,
+                    options: .regularExpression
+                  ) != nil, let containedAttestation, containedAttestation.utf8.count <= 220 else { return false }
+            let parts = containedAttestation.split(separator: ".", omittingEmptySubsequences: false)
+            return parts.count == 4 && (parts[0] == "v1" || parts[0] == "v2") &&
+                parts[1] == String(evidence.requestRunId) &&
+                parts[2] != String(repeating: "0", count: 64) &&
+                parts[2].range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil &&
+                parts[3].range(of: #"^[0-9a-f]{128}\z"#, options: .regularExpression) != nil
+        }
+    }
     nonisolated struct ApprovalReviewSelection: Decodable, Sendable {
         let schemaVersion:String; let operationId:String; let targetId:String; let challengeSha256:String
         let reviewRunId:UInt64; let replacesReviewRunId:UInt64; let requestedBy:String; let requestedAt:String; let authorizesApply:Bool
@@ -500,6 +654,7 @@ nonisolated struct NornFleetLifecycleRecord: Decodable, Sendable {
     let executionPreflight: ExecutionPreflight?
     let approvalChallenge: ApprovalChallenge?
     let approvalReviewSelection: ApprovalReviewSelection?
+    @NornRejectExplicitNull var approvalDenial: ApprovalDenial?
     let approvalReview: ApprovalReview?
     let approvalObservation: ApprovalObservation?
     let approvalRequest: ApprovalRequest?
@@ -513,6 +668,7 @@ nonisolated struct NornFleetLifecycleRecord: Decodable, Sendable {
     let effectStart: EffectStart?
     let terminalObservation: TerminalObservation?
     let scopedTerminalObservation: ScopedTerminalObservation?
+    @NornRejectExplicitNull var workloadObservation: WorkloadObservation?
     let backendObservation: BackendObservation?
     let releasePreflightObservation: ReleasePreflightObservation?
     let handoffObservation: HandoffObservation?

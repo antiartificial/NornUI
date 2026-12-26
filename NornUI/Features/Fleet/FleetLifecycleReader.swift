@@ -1,5 +1,65 @@
 import SwiftUI
 
+struct NornContainedStartHistoryAccess: Sendable {
+    var supported = false
+    var read: @Sendable (NornFleetLifecycleRecord) async throws -> NornContainedStartHistory = { _ in
+        throw NornClientError.invalidResponse
+    }
+}
+
+private struct NornContainedStartHistoryAccessKey: EnvironmentKey {
+    static let defaultValue = NornContainedStartHistoryAccess()
+}
+
+extension EnvironmentValues {
+    var containedStartHistoryAccess: NornContainedStartHistoryAccess {
+        get { self[NornContainedStartHistoryAccessKey.self] }
+        set { self[NornContainedStartHistoryAccessKey.self] = newValue }
+    }
+}
+
+// Presentation only. A launcher report cannot verify or select a plan.
+nonisolated struct LifecycleRunDraftKey: Equatable {
+    let authority: String
+    let context: NornMutationContext?
+    let operation: String
+    let target: String
+    let source: String
+    let attempt: String?
+    static func runID(_ text: String) -> UInt64? {
+        guard let id = UInt64(text), (1...9007199254740991).contains(id), String(id) == text else { return nil }
+        return id
+    }
+
+    let reported: UInt64?
+    let challenge: String?
+    let prior: UInt64?
+
+    init(_ record: NornFleetLifecycleRecord, authority: String, context: NornMutationContext?) {
+        self.authority = authority
+        self.context = context
+        operation = record.id
+        target = record.targetId
+        source = record.sourceCommit
+        attempt = record.planLaunch?.claim?.attemptId
+        challenge = record.approvalChallenge?.bindingSha256
+        prior = record.approvalReviewSelection?.reviewRunId
+        if record.phase == "requested", record.planSelection == nil,
+           let launch = record.planLaunch, launch.status == "dispatch_reported",
+           launch.request.operationId == record.id, launch.request.targetId == record.targetId,
+           launch.request.sourceCommit == record.sourceCommit, launch.request.action == record.action,
+           let claim = launch.claim, claim.operationId == record.id,
+           let report = launch.report, report.operationId == record.id, report.attemptId == claim.attemptId,
+           report.reportedBy == claim.claimedBy, !report.independentlyVerified,
+           !launch.authorizesApply, !claim.authorizesApply, !report.authorizesApply, !launch.request.authorizesApply,
+           (1...9007199254740991).contains(report.runId) {
+            reported = report.runId
+        } else {
+            reported = nil
+        }
+    }
+}
+
 struct FleetLifecycleReader: View {
     private typealias Pending = LifecyclePendingRequest
     private typealias PendingTarget = LifecyclePendingTargetRegistration
@@ -72,6 +132,16 @@ struct FleetLifecycleReader: View {
     @State private var stagePending = false
     @State private var stageErrors: Set<LifecyclePendingStage> = []
     @State private var planRun = ""
+    @State private var runDraftKey: LifecycleRunDraftKey?
+    @State private var botRequest: NornContainedBotRequest?
+    @State private var botRequestKey: String?
+    @State private var botRequestLoading = false
+    @State private var botRequestError = false
+    @State private var startHistory: NornContainedStartHistory?
+    @State private var startHistoryKey: String?
+    @State private var startHistoryLoading = false
+    @State private var startHistoryError = false
+    @Environment(\.containedStartHistoryAccess) private var startHistoryAccess
     @State private var executionPending = false
     @State private var withdrawalPending = false
     @State private var withdrawalErrorID: String?
@@ -144,8 +214,10 @@ struct FleetLifecycleReader: View {
     let inspect: (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection
     let prepareApproval: (String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalChallenge
     let selectReview: (String, String, UInt64, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection
+    let canReadContainedBotRequest: Bool
+    let readContainedBotRequest: (NornFleetLifecycleRecord) async throws -> NornContainedBotRequest
 
-    init(profileID: UUID, authority: String, canBrowse: Bool = false, list: @escaping (String) async throws -> NornFleetLifecycleDirectory = { _ in throw NornClientError.invalidResponse }, canRequest: Bool, canRegisterTarget: Bool = false, canRequestStages: Bool = false, canRequestRefreshInputs: Bool = false, canRequestExecution: Bool = false, canWithdrawExecution: Bool = false, canRetireClaim: Bool = false, canRequestExternalExecution: Bool = false, canWithdrawExternalExecution: Bool = false, canLaunchPlan: Bool = false, canSelectPlan: Bool = false, canVerifyPlan: Bool = false, canRetryPlan: Bool = false, canInspect: Bool = false, canInspectInterruption: Bool = false, canInspectLifecycleInterruption: Bool = false, canChallenge: Bool = false, canSelectReview: Bool = false, issueContext: @escaping () -> NornMutationContext?, request: @escaping (NornFleetLifecycleRequest, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord, registerTarget: @escaping (NornFleetTargetRegistration, String, String, NornMutationContext) async throws -> NornFleetRegisteredTarget = { _, _, _, _ in throw NornClientError.invalidResponse }, requestStage: @escaping (String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Stage = { _, _, _, _ in throw NornClientError.invalidResponse }, requestExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, withdrawExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, retireClaim: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, requestExternalExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, withdrawExternalExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionWithdrawal = { _, _, _ in throw NornClientError.invalidResponse }, launchPlan: @escaping (String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanLaunch = { _, _, _ in throw NornClientError.invalidResponse }, selectPlan: @escaping (String, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanSelection = { _, _, _, _ in throw NornClientError.invalidResponse }, verifyPlan: @escaping (String, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification = { _, _, _, _ in throw NornClientError.invalidResponse }, retryPlan: @escaping (String, UInt64, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification = { _, _, _, _, _ in throw NornClientError.invalidResponse }, inspect: @escaping (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }, inspectInterruption: @escaping (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }, inspectLifecycleInterruption: @escaping (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }, prepareApproval: @escaping (String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalChallenge = { _, _, _ in throw NornClientError.invalidResponse }, selectReview: @escaping (String, String, UInt64, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection = { _, _, _, _, _, _ in throw NornClientError.invalidResponse }, canBrowseTargets: Bool = false, listTargets: @escaping (String) async throws -> NornFleetTargetDirectory = { _ in throw NornClientError.invalidResponse }, readTarget: @escaping (String) async throws -> NornFleetRegisteredTarget = { _ in throw NornClientError.invalidResponse }, load: @escaping (String) async throws -> NornFleetLifecycleRecord, canBindRequestActor: Bool = false, readRequestActor: @escaping (String, NornMutationContext) async throws -> NornFleetLifecycleRequestActor = { _, _ in throw NornClientError.invalidResponse }, requestBound: @escaping (NornFleetLifecycleRequest, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord = { _, _, _, _, _ in throw NornClientError.invalidResponse }, canBindTargetActor: Bool = false, readTargetActor: @escaping (String, NornMutationContext) async throws -> NornFleetTargetRegistrationActor = { _, _ in throw NornClientError.invalidResponse }, registerTargetBound: @escaping (NornFleetTargetRegistration, String, String, String, NornMutationContext) async throws -> NornFleetRegisteredTarget = { _, _, _, _, _ in throw NornClientError.invalidResponse }, canReadTopologyDraft: Bool = false, loadTopologyDraft: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDraft = { _, _ in throw NornClientError.invalidResponse }, canReadTopologyDiagnostic: Bool = false, loadTopologyDiagnostic: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDiagnostic = { _, _ in throw NornClientError.invalidResponse }, canReadTopologyRequest: Bool = false, canRequestTopologyDraft: Bool = false, loadTopologyRequest: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyRequest = { _, _ in throw NornClientError.invalidResponse }, requestTopologyDraft: @escaping (NornFleetLifecycleRecord, String, NornFleetTopologyRequestChange, String, String, NornMutationContext) async throws -> NornFleetTopologyRequest = { _, _, _, _, _, _ in throw NornClientError.invalidResponse }, canReadTopologyDirectory: Bool = false, loadTopologyDirectory: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDirectory = { _, _ in throw NornClientError.invalidResponse }, canReadDraftRevision: Bool = false, loadDraftRevision: @escaping (NornFleetLifecycleRecord, NornFleetTopologyDraft, String) async throws -> NornFleetDraftRevision = { _, _, _ in throw NornClientError.invalidResponse }, canReadDraftRevisionRequest: Bool = false, canRequestDraftRevision: Bool = false, loadDraftRevisionRequest: @escaping (NornFleetLifecycleRecord, NornFleetTopologyDraft, String) async throws -> NornFleetDraftRevisionRequest = { _, _, _ in throw NornClientError.invalidResponse }, submitDraftRevisionRequest: @escaping (NornFleetLifecycleRecord, NornFleetTopologyDraft, String, String, String, String, NornMutationContext) async throws -> NornFleetDraftRevisionRequest = { _, _, _, _, _, _, _ in throw NornClientError.invalidResponse }) {
+    init(profileID: UUID, authority: String, canBrowse: Bool = false, list: @escaping (String) async throws -> NornFleetLifecycleDirectory = { _ in throw NornClientError.invalidResponse }, canRequest: Bool, canRegisterTarget: Bool = false, canRequestStages: Bool = false, canRequestRefreshInputs: Bool = false, canRequestExecution: Bool = false, canWithdrawExecution: Bool = false, canRetireClaim: Bool = false, canRequestExternalExecution: Bool = false, canWithdrawExternalExecution: Bool = false, canLaunchPlan: Bool = false, canSelectPlan: Bool = false, canVerifyPlan: Bool = false, canRetryPlan: Bool = false, canInspect: Bool = false, canInspectInterruption: Bool = false, canInspectLifecycleInterruption: Bool = false, canChallenge: Bool = false, canSelectReview: Bool = false, canReadContainedBotRequest: Bool = false, readContainedBotRequest: @escaping (NornFleetLifecycleRecord) async throws -> NornContainedBotRequest = { _ in throw NornClientError.invalidResponse }, issueContext: @escaping () -> NornMutationContext?, request: @escaping (NornFleetLifecycleRequest, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord, registerTarget: @escaping (NornFleetTargetRegistration, String, String, NornMutationContext) async throws -> NornFleetRegisteredTarget = { _, _, _, _ in throw NornClientError.invalidResponse }, requestStage: @escaping (String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Stage = { _, _, _, _ in throw NornClientError.invalidResponse }, requestExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, withdrawExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, retireClaim: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, requestExternalExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionRequest = { _, _, _ in throw NornClientError.invalidResponse }, withdrawExternalExecution: @escaping (NornFleetLifecycleRecord, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ExternalRemovalExecutionWithdrawal = { _, _, _ in throw NornClientError.invalidResponse }, launchPlan: @escaping (String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanLaunch = { _, _, _ in throw NornClientError.invalidResponse }, selectPlan: @escaping (String, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanSelection = { _, _, _, _ in throw NornClientError.invalidResponse }, verifyPlan: @escaping (String, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification = { _, _, _, _ in throw NornClientError.invalidResponse }, retryPlan: @escaping (String, UInt64, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.PlanVerification = { _, _, _, _, _ in throw NornClientError.invalidResponse }, inspect: @escaping (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }, inspectInterruption: @escaping (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }, inspectLifecycleInterruption: @escaping (String, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.Inspection = { _, _, _, _, _ in throw NornClientError.invalidResponse }, prepareApproval: @escaping (String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalChallenge = { _, _, _ in throw NornClientError.invalidResponse }, selectReview: @escaping (String, String, UInt64, UInt64, String, NornMutationContext) async throws -> NornFleetLifecycleRecord.ApprovalReviewSelection = { _, _, _, _, _, _ in throw NornClientError.invalidResponse }, canBrowseTargets: Bool = false, listTargets: @escaping (String) async throws -> NornFleetTargetDirectory = { _ in throw NornClientError.invalidResponse }, readTarget: @escaping (String) async throws -> NornFleetRegisteredTarget = { _ in throw NornClientError.invalidResponse }, load: @escaping (String) async throws -> NornFleetLifecycleRecord, canBindRequestActor: Bool = false, readRequestActor: @escaping (String, NornMutationContext) async throws -> NornFleetLifecycleRequestActor = { _, _ in throw NornClientError.invalidResponse }, requestBound: @escaping (NornFleetLifecycleRequest, String, String, String, NornMutationContext) async throws -> NornFleetLifecycleRecord = { _, _, _, _, _ in throw NornClientError.invalidResponse }, canBindTargetActor: Bool = false, readTargetActor: @escaping (String, NornMutationContext) async throws -> NornFleetTargetRegistrationActor = { _, _ in throw NornClientError.invalidResponse }, registerTargetBound: @escaping (NornFleetTargetRegistration, String, String, String, NornMutationContext) async throws -> NornFleetRegisteredTarget = { _, _, _, _, _ in throw NornClientError.invalidResponse }, canReadTopologyDraft: Bool = false, loadTopologyDraft: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDraft = { _, _ in throw NornClientError.invalidResponse }, canReadTopologyDiagnostic: Bool = false, loadTopologyDiagnostic: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDiagnostic = { _, _ in throw NornClientError.invalidResponse }, canReadTopologyRequest: Bool = false, canRequestTopologyDraft: Bool = false, loadTopologyRequest: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyRequest = { _, _ in throw NornClientError.invalidResponse }, requestTopologyDraft: @escaping (NornFleetLifecycleRecord, String, NornFleetTopologyRequestChange, String, String, NornMutationContext) async throws -> NornFleetTopologyRequest = { _, _, _, _, _, _ in throw NornClientError.invalidResponse }, canReadTopologyDirectory: Bool = false, loadTopologyDirectory: @escaping (NornFleetLifecycleRecord, String) async throws -> NornFleetTopologyDirectory = { _, _ in throw NornClientError.invalidResponse }, canReadDraftRevision: Bool = false, loadDraftRevision: @escaping (NornFleetLifecycleRecord, NornFleetTopologyDraft, String) async throws -> NornFleetDraftRevision = { _, _, _ in throw NornClientError.invalidResponse }, canReadDraftRevisionRequest: Bool = false, canRequestDraftRevision: Bool = false, loadDraftRevisionRequest: @escaping (NornFleetLifecycleRecord, NornFleetTopologyDraft, String) async throws -> NornFleetDraftRevisionRequest = { _, _, _ in throw NornClientError.invalidResponse }, submitDraftRevisionRequest: @escaping (NornFleetLifecycleRecord, NornFleetTopologyDraft, String, String, String, String, NornMutationContext) async throws -> NornFleetDraftRevisionRequest = { _, _, _, _, _, _, _ in throw NornClientError.invalidResponse }) {
         _pendingInterruptionJSON = AppStorage(wrappedValue: "", "fleet.lifecycle.interruption.pending.\(profileID.uuidString)")
         _pendingInspectionJSON = AppStorage(wrappedValue: "", "fleet.lifecycle.inspection.pending.\(profileID.uuidString)")
         _unconfirmedRequestsJSON = AppStorage(wrappedValue: "", "fleet.lifecycle.requests.unconfirmed.\(profileID.uuidString)")
@@ -202,6 +274,8 @@ struct FleetLifecycleReader: View {
         self.canInspectLifecycleInterruption = canInspectLifecycleInterruption
         self.canChallenge = canChallenge
         self.canSelectReview = canSelectReview
+        self.canReadContainedBotRequest = canReadContainedBotRequest
+        self.readContainedBotRequest = readContainedBotRequest
         self.issueContext = issueContext
         self.request = request
         self.registerTarget = registerTarget
@@ -442,7 +516,7 @@ struct FleetLifecycleReader: View {
                         Text(manualPlanTargetChecked ? "Plan launch is unavailable until the work-staging target is confirmed." : "Checking the registered target for plan launch…")
                     }
                 }
-                if (canLaunchPlan || canSelectPlan) && record.action != "reconcile_external_removal" && record.phase == "requested" && record.planSelection == nil && record.planLaunch == nil && manualPlanTargetChecked && !LifecycleManualPlanTarget.isWorkStaging(manualPlanTarget, targetID: record.targetId) && record.targetId.range(of: "^tgt_[0-9a-f]{64}$", options: .regularExpression) != nil {
+                if !isContainedLocalPlanning && (canLaunchPlan || canSelectPlan) && record.action != "reconcile_external_removal" && record.phase == "requested" && record.planSelection == nil && record.planLaunch == nil && manualPlanTargetChecked && !LifecycleManualPlanTarget.isWorkStaging(manualPlanTarget, targetID: record.targetId) && record.targetId.range(of: "^tgt_[0-9a-f]{64}$", options: .regularExpression) != nil {
                     Button("Recheck registered target") { Task { await refreshManualPlanTarget() } }
                 }
                 if hasUnconfirmed(record.id, kind: .planLaunch) { Text("The plan launch request could not be confirmed. Reopen the operation and inspect the authority and GitHub before taking another action.").foregroundStyle(.orange) }
@@ -452,8 +526,10 @@ struct FleetLifecycleReader: View {
                     if let claim = launch.claim { LabeledContent("Plan launch attempt", value: claim.attemptId) }
                 }
                 if let selection = record.planSelection {
-                    LabeledContent("Protected plan run", value: "\(selection.planRunId) · selected \(selection.requestedAt)")
-                    Text(record.lifecyclePlanReview == nil ? "Selection recorded. This does not approve or apply the plan." : "The review is recorded below. Selection does not approve or apply the plan.")
+                    LabeledContent(isContainedLocalPlanning ? "Disposable local plan run" : "Protected plan run", value: "\(selection.planRunId) · selected \(selection.requestedAt)")
+                    Text(isContainedLocalPlanning
+                         ? (record.lifecyclePlanReview == nil ? "Irreversible local selection recorded. This disposable evidence does not approve, execute, or authorize a protected run." : "The disposable local review is recorded below. The irreversible selection does not approve, execute, or authorize a protected run.")
+                         : (record.lifecyclePlanReview == nil ? "Selection recorded. This does not approve or apply the plan." : "The review is recorded below. Selection does not approve or apply the plan."))
                     if let verification = record.planVerification {
                         if let claim = verification.claim, let attempt = claim.attemptId, let generation = claim.generation { LabeledContent("Verification attempt", value: "\(generation) · \(attempt)") }
                         if let diagnostic = verification.diagnostic {
@@ -469,26 +545,30 @@ struct FleetLifecycleReader: View {
                                 .disabled(planVerificationPending || !pendingVerificationJSON.isEmpty || unavailable || loading)
                         }
                     } else if canVerifyPlan && record.phase == "requested" {
-                        Button("Request plan verification") { Task { await submitPlanVerification(operationID: record.id, runID: selection.planRunId) } }.disabled(planVerificationPending || !pendingVerificationJSON.isEmpty || unavailable || loading)
+                        Button(isContainedLocalPlanning ? "Request disposable local plan verification" : "Request plan verification") { Task { await submitPlanVerification(operationID: record.id, runID: selection.planRunId) } }.disabled(planVerificationPending || !pendingVerificationJSON.isEmpty || unavailable || loading)
                     }
                 } else if canSelectPlan && record.action != "reconcile_external_removal" && record.phase == "requested" {
-                    Text("Prepare a plan").font(.headline)
-                    if record.planLaunch == nil, !planLaunchPending, !hasUnconfirmed(record.id, kind: .planLaunch), !unavailable, !loading, manualPlanTargetChecked,
+                    Text(isContainedLocalPlanning ? "Select disposable local evidence" : "Prepare a plan").font(.headline)
+                    if !isContainedLocalPlanning, record.planLaunch == nil, !planLaunchPending, !hasUnconfirmed(record.id, kind: .planLaunch), !unavailable, !loading, manualPlanTargetChecked,
                        LifecycleManualPlanTarget.isWorkStaging(manualPlanTarget, targetID: record.targetId), UUID(uuidString: record.id)?.uuidString.lowercased() == record.id,
                        record.sourceCommit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
                        ["install", "change", "refresh", "teardown"].contains(record.action) {
                         Text("No plan has been selected or dispatched by Norn. For this confirmed work-staging target, once the protected workflow is published and configured, run it only if protected main currently points to source revision \(record.sourceCommit); this client has not verified main. Set fleet_environment to staging/nyc3, lifecycle_operation_id to \(record.id), and lifecycle_action to \(record.action). If main has moved, inspect the operation before creating a request for the intended revision.")
                         Link("Open GitHub plan workflow", destination: URL(string: "https://github.com/antiartificial/norn-fleet/actions/workflows/plan.yml")!)
-                    } else if record.planLaunch == nil && !planLaunchPending && !hasUnconfirmed(record.id, kind: .planLaunch) && !unavailable && !loading && !manualPlanTargetChecked {
+                    } else if !isContainedLocalPlanning && record.planLaunch == nil && !planLaunchPending && !hasUnconfirmed(record.id, kind: .planLaunch) && !unavailable && !loading && !manualPlanTargetChecked {
                         Text("Checking the registered target for plan guidance…")
-                    } else if record.planLaunch == nil && !planLaunchPending && !hasUnconfirmed(record.id, kind: .planLaunch) && !unavailable && !loading {
+                    } else if !isContainedLocalPlanning && record.planLaunch == nil && !planLaunchPending && !hasUnconfirmed(record.id, kind: .planLaunch) && !unavailable && !loading {
                         Text("Plan creation guidance is unavailable for this operation. Confirm its identity and target with the authority.")
                     }
-                    Text("After the run succeeds, enter its run ID. Selection is permanent for this operation. Request verification next.")
+                    Text(isContainedLocalPlanning
+                         ? "Enter a positive safe-integer local run ID. Selection is irreversible for this operation. It records disposable local evidence only; it does not identify, launch, approve, or authorize a protected GitHub run."
+                         : (runDraftKey?.reported == nil
+                            ? "After the run succeeds, enter its run ID. Selection is permanent for this operation. Request verification next."
+                            : "Check that the reported run succeeded in GitHub. Its ID is filled in below. Selection is permanent for this operation. Request independent verification next."))
                     HStack {
-                        TextField("Protected plan run ID", text: $planRun)
-                        Button("Select plan run") { Task { await submitPlanSelection(operationID: record.id) } }
-                            .disabled(planSelectionPending || !pendingPlanSelectionJSON.isEmpty || unavailable || loading || UInt64(planRun) == nil)
+                        TextField(isContainedLocalPlanning ? "Disposable local run ID" : "Protected plan run ID", text: $planRun)
+                        Button(isContainedLocalPlanning ? "Select disposable local plan run" : "Select plan run") { Task { await submitPlanSelection(operationID: record.id) } }
+                            .disabled(planSelectionPending || !pendingPlanSelectionJSON.isEmpty || unavailable || loading || LifecycleRunDraftKey.runID(planRun) == nil)
                     }
                     Text("This fixes the run for this operation. It does not dispatch, approve, or apply it.")
                 }
@@ -535,7 +615,9 @@ struct FleetLifecycleReader: View {
                         Label("Start recorded; effect outcome unknown. Inspect the journal, fence, provider and state evidence before any retry.", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                     } else if start.status == "scope_verified" {
-                        Label("Reviewed state and provider scope verified at the terminal observation; current state may have changed. Workload readiness has not been checked; this receipt does not release either fence.", systemImage: "checkmark.circle")
+                        Label(record.workloadObservation == nil
+                            ? "Reviewed state and provider scope verified at the terminal observation; current state may have changed. Workload readiness has not been checked; this receipt does not release either fence."
+                            : "Reviewed state and provider scope verified at the terminal observation; current state may have changed. A historical scoped application response is recorded below, but current workload health and readiness are unknown. Neither receipt releases a fence.", systemImage: "checkmark.circle")
                     } else {
                         Label(record.terminalObservation?.contractReport != nil
                             ? "Post-state and provider absence verified at the terminal observation; current state may have changed. The terminal verifier reported the Fleet contract check passed for the reviewed plan and post-state. This does not release the fence or prove protected destroy."
@@ -558,18 +640,82 @@ struct FleetLifecycleReader: View {
                     LabeledContent("Verified post-state", value: "\(terminal.postLineage) · serial \(terminal.postSerial) · version \(terminal.postBackendVersionId)")
                     LabeledContent("Terminal evidence", value: terminal.terminalEvidenceSha256)
                 }
+                if let observation = record.workloadObservation {
+                    LabeledContent("Historical application response", value: observation.observedAt)
+                    Text("At that time, the application answered the verified scoped request. Contract \(observation.contractSha256); observation \(observation.observationSha256); nonce \(observation.nonceSha256); response \(observation.responseSha256). Current application health and readiness are unknown. This evidence does not authorize apply or release either fence.")
+                        .font(.caption)
+                }
                 if canChallenge, record.phase == "planned", let review = record.lifecyclePlanReview, !review.resources.contains(where: { $0.change == "unknown" }), record.approvalChallenge == nil {
-                    Button("Prepare approval handoff") { Task { await submitApprovalChallenge(operationID:record.id) } }.disabled(challengePending || unavailable || loading)
+                    Button(isContainedLocalPlanning ? "Request disposable local approval challenge" : "Prepare approval handoff") { Task { await submitApprovalChallenge(operationID:record.id) } }.disabled(challengePending || unavailable || loading)
+                    if isContainedLocalPlanning {
+                        Text("This challenge is disposable local evidence only. It is not approval and cannot enable execution.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if challengeErrors.contains(record.id) { Text("The approval handoff could not be confirmed. Reopen the operation before retrying.").foregroundStyle(.secondary) }
                 if let challenge = record.approvalChallenge {
                     LabeledContent("Approval challenge", value:challenge.bindingSha256)
-                    if record.effectStart == nil {
+                    if canReadContainedBotRequest && NornClient.isContainedQualification(record) {
+                        Button(botRequestLoading ? "Refreshing bot request…" : "Refresh bot request status") {
+                            Task { await refreshContainedBotRequest(record) }
+                        }
+                        .disabled(botRequestLoading || unavailable || loading)
+                        if let request = botRequest,
+                           botRequestKey == containedBotRequestKey(record),
+                           request.operationId == record.id,
+                           request.targetId == record.targetId,
+                           request.challengeSha256 == challenge.bindingSha256 {
+                            LabeledContent("Bot request run", value: String(request.requestRunId))
+                            LabeledContent("Observed", value: Date(timeIntervalSince1970: Double(request.observedUnixMicros) / 1_000_000).formatted(date: .abbreviated, time: .standard))
+                            Text("The bot requested review. An independent human decision is still required.")
+                                .font(.caption)
+                        } else if botRequestError {
+                            Text("The bot request could not be confirmed. No request status is being shown.")
+                                .font(.caption).foregroundStyle(.orange)
+                        } else {
+                            Text("Refresh to check whether the bot requested review.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if NornClient.isContainedQualification(record) {
+                        Text("Bot request status is unavailable: the server did not advertise the exact compatible route or this principal lacks api:read and platform:operate.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if NornClient.isApprovedContainedOperation(record) {
+                        if startHistoryAccess.supported {
+                            Button(startHistoryLoading ? "Refreshing local start history…" : "Refresh local start history") {
+                                Task { await refreshContainedStartHistory(record) }
+                            }
+                            .disabled(startHistoryLoading || unavailable || loading)
+                            if let history = startHistory, startHistoryKey == containedStartHistoryKey(record) {
+                                LabeledContent("Historical admission", value: history.admission.recordedAt.formatted(date: .abbreviated, time: .standard))
+                                if let start = history.start {
+                                    LabeledContent("Historical start", value: start.recordedAt.formatted(date: .abbreviated, time: .standard))
+                                }
+                                if let observed = history.observed {
+                                    LabeledContent("Historical observation", value: observed.recordedAt.formatted(date: .abbreviated, time: .standard))
+                                }
+                                Text("Operator-only local review history. This contiguous historical prefix does not authorize apply, release a fence, prove completion, or establish current workload readiness.")
+                                    .font(.caption)
+                            } else if startHistoryError {
+                                Text("Local start history could not be confirmed. No historical result is being shown.")
+                                    .font(.caption).foregroundStyle(.orange)
+                            } else {
+                                Text("Refresh to read operator-only historical admission and start evidence.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Local start history is unavailable: the authority did not advertise the exact compatible route or this principal lacks explicit api:read and platform:operate scopes.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let denial = record.approvalDenial {
+                        Text("Denied at \(denial.evidence.observedAt). Execution is blocked. Start a new operation for a revised plan.")
+                    } else if record.effectStart == nil {
                         Text("The challenge itself is not approval. State must be checked again before execution.")
                         if LifecycleManualPlanTarget.isWorkStagingReview(challenge.binding, targetID: record.targetId) {
                             Text("Verify the bot request on protected main and the reviewed revision. As antiartificial, run the same workflow with decision approve or deny, request_run_id set to the bot run ID, and binding_sha256 set to \(challenge.bindingSha256). Submit only the successful approval run ID within 30 minutes.")
                             if let url=URL(string:"https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-lifecycle-review.yml") { Link("Open protected GitHub review", destination:url) }
-                        } else {
+                        } else if !NornClient.isContainedQualification(record) {
                             Text("Work-staging review guidance is unavailable for this target or source revision. Confirm the appropriate protected review path.")
                         }
                     } else {
@@ -578,16 +724,16 @@ struct FleetLifecycleReader: View {
                     if let selection=record.approvalReviewSelection {
                         LabeledContent("GitHub review run",value:"\(selection.reviewRunId)")
                         if let url=URL(string:"https://github.com/antiartificial/norn-fleet/actions/runs/\(selection.reviewRunId)") { Link("Open selected review run",destination:url) }
-                        if let review=record.approvalReview { Text(record.effectStart == nil ? "Independently verified at \(review.observedAt). This does not authorize execution; fresh state verification is required." : record.effectStart?.status == "scope_verified" ? "Independently verified at \(review.observedAt). The reviewed scope was verified; workload readiness remains unchecked." : "Independently verified at \(review.observedAt). The start outcome is unconfirmed.") }
-                        else { Text("Selected; independent verification is not yet recorded. Check the GitHub review and verifier.") }
+                        if let review=record.approvalReview { Text(record.effectStart == nil ? "Independently verified at \(review.observedAt). This does not authorize execution; fresh state verification is required." : record.effectStart?.status == "scope_verified" ? "Independently verified at \(review.observedAt). The reviewed scope was verified; current workload readiness is not established." : "Independently verified at \(review.observedAt). The start outcome is unconfirmed.") }
+                        else if record.approvalDenial == nil { Text("Selected; independent verification is not yet recorded. Check the GitHub review and verifier.") }
                     }
                     if record.reservationObservation != nil && record.effectStart == nil {
                         Text("Review selection is locked while the target reservation exists or cannot be confirmed.")
                     }
-                    if canSelectReview && LifecycleManualPlanTarget.isWorkStagingReview(challenge.binding, targetID: record.targetId) && record.effectStart == nil && record.reservationObservation == nil {
+                    if canSelectReview && record.approvalDenial == nil && LifecycleManualPlanTarget.isWorkStagingReview(challenge.binding, targetID: record.targetId) && record.effectStart == nil && record.reservationObservation == nil {
                         HStack {
                             TextField("GitHub review run ID",text:$reviewRun)
-                            Button(record.approvalReviewSelection == nil ? "Select review run" : "Select replacement review") { Task { await submitApprovalReview(operationID:record.id,challenge:challenge.bindingSha256,prior:record.approvalReviewSelection?.reviewRunId ?? 0) } }.disabled(reviewPending || !pendingReviewJSON.isEmpty || unavailable || loading)
+                            Button(record.approvalReviewSelection == nil ? "Select review run" : "Select replacement review") { Task { await submitApprovalReview(operationID:record.id,challenge:challenge.bindingSha256,prior:record.approvalReviewSelection?.reviewRunId ?? 0) } }.disabled(reviewPending || !pendingReviewJSON.isEmpty || unavailable || loading || LifecycleRunDraftKey.runID(reviewRun) == nil || LifecycleRunDraftKey.runID(reviewRun) == record.approvalReviewSelection?.reviewRunId)
                         }
                         Text("Selection queues read-only verification. A replacement names the current run and fences its late result.").font(.caption)
                     }
@@ -768,6 +914,10 @@ struct FleetLifecycleReader: View {
         LifecycleActionEligibility.canSubmit(operationID: operationID, selectedID: selectedID, loading: loading, unavailable: unavailable)
     }
 
+    private var isContainedLocalPlanning: Bool {
+        canSelectPlan && canVerifyPlan && canChallenge && !canRequest && !canLaunchPlan
+    }
+
     private func hasUnconfirmed(_ operationID: String, kind: LifecycleUnconfirmedRequest.Kind) -> Bool {
         guard let pending = try? LifecycleUnconfirmedRequest.decodeStored(unconfirmedRequestsJSON) else { return true }
         return pending.contains(.init(authority: authority, operation: operationID, kind: kind))
@@ -802,7 +952,8 @@ struct FleetLifecycleReader: View {
         guard !reviewPending, pendingReviewJSON.isEmpty, canSubmit(operationID: operationID), let current=record, current.id == operationID,
               let binding=current.approvalChallenge?.binding, current.approvalChallenge?.bindingSha256 == challenge,
               LifecycleManualPlanTarget.isWorkStagingReview(binding, targetID: current.targetId),
-              let run=UInt64(reviewRun),run>0,run<=9007199254740991,run != prior,let context=issueContext(),
+              runDraftKey == LifecycleRunDraftKey(current, authority: authority, context: issueContext()),
+              let run=LifecycleRunDraftKey.runID(reviewRun),run != prior,let context=issueContext(),
               let encoded = try? LifecycleStoredReview(authority: authority, operation: operationID, challenge: challenge, runID: run, replacesRunID: prior).encoded() else {return}
         pendingReviewJSON = encoded
         reviewPending=true;defer {reviewPending=false}
@@ -895,7 +1046,9 @@ struct FleetLifecycleReader: View {
     }
 
     private func submitPlanSelection(operationID: String) async {
-        guard !planSelectionPending, pendingPlanSelectionJSON.isEmpty, canSubmit(operationID: operationID), let runID = UInt64(planRun), runID > 0, runID <= 9007199254740991, let context = issueContext(),
+        guard let current = record, current.id == operationID, current.planSelection == nil,
+              runDraftKey == LifecycleRunDraftKey(current, authority: authority, context: issueContext()),
+              !planSelectionPending, pendingPlanSelectionJSON.isEmpty, canSubmit(operationID: operationID), let runID = LifecycleRunDraftKey.runID(planRun), let context = issueContext(),
               let encoded = try? LifecycleStoredPlanSelection(authority: authority, operation: operationID, runID: runID).encoded() else { return }
         pendingPlanSelectionJSON = encoded
         planSelectionPending = true
@@ -1231,6 +1384,9 @@ struct FleetLifecycleReader: View {
             loading = false
             selectedID = result.id
             draft = result.id
+            runDraftKey = nil
+            planRun = ""
+            reviewRun = ""
             record = result
             lastChecked = nil
             unavailable = false
@@ -1282,7 +1438,7 @@ struct FleetLifecycleReader: View {
         manualPlanTargetReads.invalidate()
         manualPlanTarget = nil
         manualPlanTargetChecked = false
-        guard (canSelectPlan || canLaunchPlan), let current = record, current.id == selectedID,
+        guard !isContainedLocalPlanning, (canSelectPlan || canLaunchPlan), let current = record, current.id == selectedID,
               current.phase == "requested", current.action != "reconcile_external_removal",
               current.targetId.range(of: "^tgt_[0-9a-f]{64}$", options: .regularExpression) != nil else {
             manualPlanTargetChecked = true
@@ -1331,6 +1487,24 @@ struct FleetLifecycleReader: View {
                 unavailable = true
                 return
             }
+            let key = LifecycleRunDraftKey(value, authority: authority, context: context)
+            let nextBotKey = containedBotRequestKey(value)
+            if nextBotKey != botRequestKey {
+                botRequest = nil
+                botRequestKey = nil
+                botRequestError = false
+            }
+            let nextStartHistoryKey = containedStartHistoryKey(value)
+            if nextStartHistoryKey != startHistoryKey {
+                startHistory = nil
+                startHistoryKey = nil
+                startHistoryError = false
+            }
+            if key != runDraftKey {
+                planRun = key.reported.map { String($0) } ?? ""
+                reviewRun = ""
+                runDraftKey = key
+            }
             record = value
             lastChecked = Date()
             if value.planLaunch != nil { confirmUnconfirmed(id, kind: .planLaunch) }
@@ -1374,6 +1548,61 @@ struct FleetLifecycleReader: View {
                 }
             }
             unavailable = false
+        }
+    }
+
+    private func containedBotRequestKey(_ value: NornFleetLifecycleRecord) -> String? {
+        guard NornClient.isContainedQualification(value), let challenge = value.approvalChallenge else { return nil }
+        return "\(value.id):\(value.targetId):\(challenge.bindingSha256)"
+    }
+
+    private func containedStartHistoryKey(_ value: NornFleetLifecycleRecord) -> String? {
+        guard NornClient.isApprovedContainedOperation(value), let review = value.approvalReview else { return nil }
+        return "\(value.id):\(value.targetId):\(review.challengeSha256):\(review.reviewRunId)"
+    }
+
+    @MainActor private func refreshContainedStartHistory(_ value: NornFleetLifecycleRecord) async {
+        guard startHistoryAccess.supported, !startHistoryLoading,
+              record?.id == value.id, let expectedKey = containedStartHistoryKey(value) else { return }
+        startHistoryLoading = true
+        startHistory = nil
+        startHistoryKey = nil
+        startHistoryError = false
+        defer { startHistoryLoading = false }
+        do {
+            let result = try await startHistoryAccess.read(value)
+            guard let current = record, containedStartHistoryKey(current) == expectedKey,
+                  result.matches(operation: current) else { return }
+            startHistory = result
+            startHistoryKey = expectedKey
+        } catch {
+            guard let current = record, containedStartHistoryKey(current) == expectedKey else { return }
+            startHistory = nil
+            startHistoryKey = nil
+            startHistoryError = true
+        }
+    }
+
+    @MainActor private func refreshContainedBotRequest(_ value: NornFleetLifecycleRecord) async {
+        guard canReadContainedBotRequest, !botRequestLoading,
+              record?.id == value.id, let expectedKey = containedBotRequestKey(value) else { return }
+        botRequestLoading = true
+        botRequest = nil
+        botRequestKey = nil
+        botRequestError = false
+        defer { botRequestLoading = false }
+        do {
+            let result = try await readContainedBotRequest(value)
+            guard let current = record, current.id == value.id, containedBotRequestKey(current) == expectedKey,
+                  result.operationId == value.id, result.targetId == value.targetId,
+                  result.challengeSha256 == value.approvalChallenge?.bindingSha256 else { return }
+            botRequest = result
+            botRequestKey = expectedKey
+        } catch {
+            guard let current = record, current.id == value.id, containedBotRequestKey(current) == expectedKey else { return }
+            botRequest = nil
+            botRequestKey = nil
+            botRequestError = true
         }
     }
 }

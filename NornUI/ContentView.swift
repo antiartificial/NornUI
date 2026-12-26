@@ -67,8 +67,41 @@ struct ContentView: View {
 			CreateAppSheet(
 				profileID: appModel.selectedProfileID,
 				canCreate: appModel.canManageApps,
+				environment: appModel.environmentID,
+				initialReviewID: appModel.selectedLaunchReviewID,
+				isInboxReview: appModel.isSelectedLaunchReviewInbox,
+				canUseLocalExecutor: appModel.canUseLocalExecutor,
+				localExecutorRequester: appModel.localExecutorRequester,
 				issueMutationContext: { appModel.issueMutationContext() }
-			) { request, context in await appModel.createApp(request, context: context) != nil }
+			) { request, context in
+				await appModel.createApp(request, context: context) != nil
+			} onReview: { request, context in
+				await appModel.createLaunchReview(request, context: context)
+			} onResumeReview: { id, context in
+				await appModel.launchReview(id: id, context: context)
+			} onReviewStatus: { id, context in
+				await appModel.launchReviewStatus(id: id, context: context)
+			} onReviewRehearsal: { id, context in
+				await appModel.launchReviewRehearsal(id: id, context: context)
+			} onReviewAction: { id, digest, action, idempotencyKey, context in
+				await appModel.performLaunchReviewAction(
+					id: id,
+					digest: digest,
+					action: action,
+					idempotencyKey: idempotencyKey,
+					context: context
+				)
+			} onLocalDeployment: { review, receipt, context in
+				await appModel.loadLocalDeployment(review: review, receipt: receipt, context: context)
+			} onPerformLocalDeployment: { review, receipt, request, idempotencyKey, context in
+				await appModel.performLocalDeployment(
+					review: review,
+					receipt: receipt,
+					request: request,
+					idempotencyKey: idempotencyKey,
+					context: context
+				)
+			}
 		}
         .task { await appModel.start() }
         .onChange(of: appModel.navigation, initial: true) { _, _ in updateDeploymentActivityVisibility() }
@@ -177,6 +210,19 @@ struct ContentView: View {
                     appModel.selectDeployment(id: deployment.id)
                     appModel.navigate(to: .delivery)
                 },
+                launchHistory: appModel.launchHistory,
+                launchInbox: appModel.launchInbox,
+                canReadLaunchHistory: appModel.canReadLaunchHistory,
+                canReviewLaunchInbox: appModel.canReviewLaunchInbox,
+                isLaunchHistoryRefreshing: appModel.isLaunchHistoryRefreshing,
+                launchHistoryError: appModel.launchHistoryError,
+                onRefreshLaunchHistory: { Task { await appModel.refreshLaunchHistory() } },
+                onOpenLaunchReview: { review, isInbox in
+                    appModel.openLaunchReview(review.reviewId, isInbox: isInbox)
+                },
+                onLaunchHistoryVisibilityChanged: {
+                    appModel.setLaunchHistoryVisible($0, profileID: activityProfileID)
+                },
 				selectedAppName: $appModel.selectedAppName,
 				selectedService: $appModel.selectedService,
 				canCreate: appModel.canManageApps,
@@ -190,7 +236,7 @@ struct ContentView: View {
                 },
 				profileID: appModel.selectedProfileID,
 				isRecoveryConnected: appModel.canReadRuntime,
-				onCreate: { appModel.isShowingCreateApp = true },
+				onCreate: { appModel.beginCreatingApp() },
 				onEnable: { app in
 					let context = appModel.issueMutationContext()
 					Task { await appModel.setAppDeployment(app: app, enabled: true, context: context) }
@@ -324,6 +370,8 @@ struct ContentView: View {
                 onListLifecycleTargets: { cursor in try await appModel.fleetTargetDirectory(cursor: cursor) },
                 onReadLifecycleTarget: { id in try await appModel.fleetRegisteredTarget(id: id) },
                 onListLifecycle: { cursor in try await appModel.fleetLifecycleDirectory(cursor: cursor) },
+                canReadContainedBotRequest: appModel.containedLifecycleBotRequestSupported,
+                onReadContainedBotRequest: { try await appModel.containedLifecycleBotRequest(operation: $0) },
                 onReadLifecycle: { id in try await appModel.fleetLifecycleOperation(id: id) },
                 lifecycleRequestSupported: appModel.canRequestFleetLifecycle,
                 lifecycleRequestActorSupported: appModel.canBindFleetLifecycleRequestActor,

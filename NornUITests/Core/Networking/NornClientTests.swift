@@ -896,6 +896,497 @@ final class NornClientTests: XCTestCase {
         XCTAssertEqual(payload["port"] as? Int, 8080)
     }
 
+    func testCreateLaunchReviewUsesAuthenticatedSharedContract() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: NornLaunchModelTests.reviewJSON)
+        }
+
+        let client = try await makeClient()
+        let review = try await client.createLaunchReview(.init(
+            intent: .init(name: "orders", source: "acme/orders", environment: "development", revision: nil, workloads: []),
+            ref: "main",
+            mappings: ["api": "services/api/Dockerfile"]
+        ))
+
+        XCTAssertEqual(review.id, "review-1")
+        XCTAssertEqual(review.scenario.plan.intent.revision, String(repeating: "a", count: 40))
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "POST")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: Any])
+        XCTAssertNil((payload["intent"] as? [String: Any])?["revision"])
+        XCTAssertNil(payload["secrets"])
+        XCTAssertNil(payload["checks"])
+        XCTAssertNil(payload["observations"])
+    }
+
+    func testResumeLaunchReviewUsesEncodedVersionedRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            return Self.response(request, status: 200, body: NornLaunchModelTests.reviewJSON)
+        }
+
+        let client = try await makeClient()
+        let review = try await client.launchReview(id: "review one")
+
+        XCTAssertEqual(review.digest, "sha256:abc")
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review%20one")
+    }
+
+    func testLaunchHistoryUsesAuthenticatedReadOnlyReviewsRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: """
+            {"reviews":[\(NornLaunchModelTests.summaryJSON)]}
+            """)
+        }
+
+        let reviews = try await makeClient().launchHistory(inbox: false)
+
+        XCTAssertEqual(reviews.map(\.reviewId), ["review-1"])
+        XCTAssertEqual(reviews.first?.rehearsalStatus, "rolled-back")
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+        XCTAssertNil(recorder.lastBody)
+        XCTAssertNil(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+
+    func testLaunchInboxUsesSeparatePendingOnlyRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            let pending = NornLaunchModelTests.summaryJSON
+                .replacingOccurrences(of: "\"status\":\"rehearsed\"", with: "\"status\":\"pending\"")
+            return Self.response(request, status: 200, body: "{\"reviews\":[\(pending)]}")
+        }
+
+        let reviews = try await makeClient().launchHistory(inbox: true)
+
+        XCTAssertEqual(reviews.map(\.status), ["pending"])
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/inbox")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+        XCTAssertNil(recorder.lastBody)
+    }
+
+    func testLaunchHistoryRejectsInvalidScopeAndOrdering() async throws {
+        let cases = [
+            (true, "{\"reviews\":[\(NornLaunchModelTests.summaryJSON)]}"),
+            (true, """
+            {"reviews":[
+              {"reviewId":"review-1","app":"orders","environment":"local","revision":"a","status":"pending","updatedAt":"2026-12-24T18:30:01Z"},
+              {"reviewId":"review-2","app":"billing","environment":"local","revision":"b","status":"pending","updatedAt":"2026-12-24T18:30:02Z"}
+            ]}
+            """)
+        ]
+
+        for (inbox, body) in cases {
+            NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+            do {
+                _ = try await makeClient().launchHistory(inbox: inbox)
+                XCTFail("Expected invalid scoped launch history")
+            } catch let error as NornClientError {
+                XCTAssertEqual(error, .invalidResponse)
+            }
+        }
+    }
+
+    func testHistoryAllowsOlderReviewsUpdatedAfterNewerOnes() async throws {
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 200, body: """
+            {"reviews":[
+              {"reviewId":"review-2","app":"orders","environment":"local","revision":"b","status":"pending","updatedAt":"2026-12-24T18:30:01Z"},
+              {"reviewId":"review-1","app":"orders","environment":"local","revision":"a","status":"approved","updatedAt":"2026-12-24T18:30:02Z"}
+            ]}
+            """)
+        }
+        let rows = try await makeClient().launchHistory(inbox: false)
+        XCTAssertEqual(rows.map(\.reviewId), ["review-2", "review-1"])
+    }
+
+    func testLaunchReviewRejectsUnresolvedRevision() async throws {
+        NornURLProtocol.setHandler { request in
+            let body = NornLaunchModelTests.reviewJSON.replacingOccurrences(
+                of: "\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+                with: "\"revision\":null"
+            )
+            return Self.response(request, status: 200, body: body)
+        }
+
+        let client = try await makeClient()
+        do {
+            _ = try await client.launchReview(id: "review-1")
+            XCTFail("Expected unresolved launch review to be rejected")
+        } catch let error as NornClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+    }
+
+    func testLaunchReviewStatusUsesAuthenticatedStatusRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "pending", reviewID: "review one"))
+        }
+
+        let status = try await makeClient().launchReviewStatus(id: "review one")
+        let receipt = try XCTUnwrap(status.receipt)
+
+        XCTAssertEqual(receipt.status, .pending)
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review%20one/status")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+    }
+
+    func testLaunchReviewStatusDistinguishesMissingStatus() async throws {
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 404, body: #"{"error":"status not found"}"#)
+        }
+
+        let status = try await makeClient().launchReviewStatus(id: "review-1")
+
+        XCTAssertEqual(status, .missing)
+    }
+
+    func testLaunchReviewStatusDoesNotTreatOfflineAsMissing() async throws {
+        NornURLProtocol.setHandler { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+
+        do {
+            _ = try await makeClient().launchReviewStatus(id: "review-1")
+            XCTFail("Expected the transport failure to remain an error")
+        } catch let error as NornClientError {
+            guard case .transport = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
+    func testLaunchReviewStatusRequiresOperationForRehearsedReceipt() async throws {
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "rehearsed"))
+        }
+
+        do {
+            _ = try await makeClient().launchReviewStatus(id: "review-1")
+            XCTFail("Expected a rehearsed receipt without its operation to be rejected")
+        } catch let error as NornClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+    }
+
+    func testLaunchReviewRehearsalUsesAuthenticatedReadOnlyRoute() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: NornLaunchModelTests.rehearsalJSON)
+        }
+
+        let rehearsal = try await makeClient().launchReviewRehearsal(id: "review-1")
+
+        XCTAssertEqual(rehearsal.operationId, "operation-1")
+        XCTAssertEqual(rehearsal.status, .rolledBack)
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review-1/rehearsals")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+        XCTAssertNil(recorder.lastBody)
+        XCTAssertNil(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+
+    func testLaunchReviewRehearsalRejectsMismatchedReview() async throws {
+        NornURLProtocol.setHandler { request in
+            let body = NornLaunchModelTests.rehearsalJSON.replacingOccurrences(
+                of: "\"reviewId\":\"review-1\"",
+                with: "\"reviewId\":\"other-review\""
+            )
+            return Self.response(request, status: 200, body: body)
+        }
+
+        do {
+            _ = try await makeClient().launchReviewRehearsal(id: "review-1")
+            XCTFail("Expected a mismatched rehearsal result to be rejected")
+        } catch let error as NornClientError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+    }
+
+    func testLaunchReviewActionSendsDigestAndIdempotencyKey() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "approved"))
+        }
+
+        let receipt = try await makeClient().performLaunchReviewAction(
+            id: "review-1",
+            request: .init(action: .request, digest: "sha256:abc"),
+            idempotencyKey: "launch-request-1"
+        )
+
+        XCTAssertEqual(receipt.status, .approved)
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/review-1/actions")
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "POST")
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"), "launch-request-1")
+        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: String])
+        XCTAssertEqual(payload, ["action": "request", "digest": "sha256:abc"])
+    }
+
+    func testLaunchReviewActionsAllowSeparateAdminDecisions() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            let body = NornURLProtocol.body(of: request) ?? Data()
+            let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: String])
+            return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: payload["action"] == "approve" ? "approved" : "rejected"))
+        }
+        let client = try await makeClient()
+
+        for action in [NornLaunchReviewAction.approve, .reject] {
+            let receipt = try await client.performLaunchReviewAction(
+                id: "review-1",
+                request: .init(action: action, digest: "sha256:abc"),
+                idempotencyKey: "launch-\(action.rawValue)-review-1"
+            )
+            XCTAssertEqual(receipt.status.rawValue, action == .approve ? "approved" : "rejected")
+            XCTAssertEqual(receipt.requester, "operator-1")
+            XCTAssertEqual(receipt.decider, "admin-1")
+            let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: String])
+            XCTAssertEqual(payload["action"], action.rawValue)
+        }
+    }
+
+    func testLaunchReviewCancelUsesRequesterActionContract() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            return Self.response(request, status: 200, body: Self.launchReceiptJSON(status: "cancelled"))
+        }
+
+        let receipt = try await makeClient().performLaunchReviewAction(
+            id: "review-1",
+            request: .init(action: .cancel, digest: "sha256:abc"),
+            idempotencyKey: "launch-cancel-review-1"
+        )
+
+        XCTAssertEqual(receipt.status, .cancelled)
+        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: String])
+        XCTAssertEqual(payload, ["action": "cancel", "digest": "sha256:abc"])
+        XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"), "launch-cancel-review-1")
+    }
+
+	func testLocalDeploymentReadsExactAuthenticatedGrantRoute() async throws {
+		let recorder = RequestRecorder()
+		NornURLProtocol.setHandler { request in
+			recorder.record(request, body: NornURLProtocol.body(of: request))
+			return Self.response(request, status: 200, body: Self.localDeploymentJSON)
+		}
+
+		let deployment = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+
+		XCTAssertEqual(deployment.status, "ready")
+		XCTAssertTrue(deployment.canDeploy)
+		XCTAssertNil(deployment.timeline)
+		XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+		XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/\(Self.localReviewID)/deployment")
+		XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-test-token")
+		XCTAssertNil(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"))
+		XCTAssertNil(recorder.lastBody)
+	}
+
+	func testLocalDeploymentDecodesValidatedNewestFirstTimeline() async throws {
+		let timeline = #","timeline":[{"operationId":"local.operation:2","stage":"verified","observedAt":"2026-12-25T18:30:01.125Z","reason":""},{"operationId":"local_operation-1","stage":"starting","observedAt":"2026-12-25T18:30:00Z","reason":"operator-confirmed"}]"#
+		let body = String(Self.localDeploymentJSON.dropLast()) + timeline + "}"
+		NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+
+		let deployment = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+
+		XCTAssertEqual(deployment.timeline?.map(\.operationId), ["local.operation:2", "local_operation-1"])
+		XCTAssertEqual(deployment.timeline?.map(\.stage), ["verified", "starting"])
+	}
+
+	func testLocalDeploymentDecodesValidatedDiagnostics() async throws {
+		let diagnostics = #","diagnostics":{"health":"healthy","checkedAt":"2026-12-25T18:30:01.125Z","repair":"enabled","alert":"none"}"#
+		let body = String(Self.localDeploymentJSON.dropLast()) + diagnostics + "}"
+		NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+
+		let deployment = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+
+		XCTAssertEqual(deployment.diagnostics?.health, "healthy")
+		XCTAssertEqual(deployment.diagnostics?.checkedAt, "2026-12-25T18:30:01.125Z")
+		XCTAssertEqual(deployment.diagnostics?.repair, "enabled")
+		XCTAssertEqual(deployment.diagnostics?.alert, "none")
+	}
+
+	func testLocalDeploymentRejectsInvalidDiagnostics() async throws {
+		let invalidDiagnostics = [
+			#"{"health":"passing","checkedAt":"2026-12-25T18:30:01Z","repair":"enabled","alert":"none"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T12:30:01-06:00","repair":"enabled","alert":"none"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T18:30:01Z","repair":"automatic","alert":"none"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T18:30:01Z","repair":"enabled","alert":"warning"}"#,
+			#"{"health":"healthy","checkedAt":"2026-12-25T18:30:01Z","repair":"enabled"}"#
+		]
+
+		for diagnostics in invalidDiagnostics {
+			let body = String(Self.localDeploymentJSON.dropLast()) + ",\"diagnostics\":\(diagnostics)}"
+			NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+			do {
+				_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+				XCTFail("Expected invalid local deployment diagnostics")
+			} catch let error as NornClientError {
+				XCTAssertEqual(error, .invalidResponse)
+			}
+		}
+	}
+
+	func testLocalDeploymentRejectsUnsafeOrMisorderedTimeline() async throws {
+		let invalidTimelines = [
+			#"[{"operationId":"bad id","stage":"verified","observedAt":"2026-12-25T18:30:01Z","reason":""}]"#,
+			#"[{"operationId":"operation-1","stage":"ready","observedAt":"2026-12-25T18:30:01Z","reason":""}]"#,
+			#"[{"operationId":"operation-2","stage":"verified","observedAt":"2026-12-25T18:30:00Z","reason":""},{"operationId":"operation-1","stage":"starting","observedAt":"2026-12-25T18:30:01Z","reason":""}]"#,
+			#"[{"operationId":"operation-1","stage":"blocked","observedAt":"2026-12-25T12:30:00-06:00","reason":""}]"#,
+			#"[{"operationId":"operation-1","stage":"blocked","observedAt":"2026-12-25T18:30:00Z","reason":"raw detail"}]"#
+		]
+
+		for timeline in invalidTimelines {
+			let body = String(Self.localDeploymentJSON.dropLast()) + ",\"timeline\":\(timeline)}"
+			NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+			do {
+				_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+				XCTFail("Expected unsafe local deployment timeline")
+			} catch let error as NornClientError {
+				XCTAssertEqual(error, .invalidResponse)
+			}
+		}
+	}
+
+	func testLocalDeploymentRejectsTimelineOverMaximumHistory() async throws {
+		let event = #"{"operationId":"operation-1","stage":"verified","observedAt":"2026-12-25T18:30:00Z","reason":""}"#
+		let timeline = Array(repeating: event, count: 33).joined(separator: ",")
+		let body = String(Self.localDeploymentJSON.dropLast()) + ",\"timeline\":[\(timeline)]}"
+		NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+
+		do {
+			_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+			XCTFail("Expected oversized local deployment timeline")
+		} catch let error as NornClientError {
+			XCTAssertEqual(error, .invalidResponse)
+		}
+	}
+
+	func testLocalDeploymentPostsExactBindingAndIdempotencyKey() async throws {
+		let recorder = RequestRecorder()
+		NornURLProtocol.setHandler { request in
+			recorder.record(request, body: NornURLProtocol.body(of: request))
+			return Self.response(request, status: 200, body: Self.localDeploymentJSON.replacingOccurrences(of: "\"status\":\"ready\"", with: "\"status\":\"running\""))
+		}
+		let request = NornLocalDeploymentRequest(
+			action: "deploy",
+			digest: Self.localDigest,
+			revision: Self.localRevision,
+			artifact: Self.localArtifact,
+			target: "local-guest"
+		)
+
+		let deployment = try await makeClient().performLocalDeployment(
+			reviewID: Self.localReviewID,
+			request: request,
+			idempotencyKey: "local-deploy-attempt-1"
+		)
+
+		XCTAssertEqual(deployment.status, "running")
+		XCTAssertEqual(recorder.lastRequest?.httpMethod, "POST")
+		XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/launch/reviews/\(Self.localReviewID)/deployment")
+		XCTAssertEqual(recorder.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key"), "local-deploy-attempt-1")
+		let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.lastBody)) as? [String: String])
+		XCTAssertEqual(payload, [
+			"action": "deploy",
+			"digest": Self.localDigest,
+			"revision": Self.localRevision,
+			"artifact": Self.localArtifact,
+			"target": "local-guest"
+		])
+	}
+
+	func testLocalDeploymentRejectsInvalidRequestBeforeNetwork() async throws {
+		let recorder = RequestRecorder()
+		NornURLProtocol.setHandler { request in
+			recorder.record(request, body: NornURLProtocol.body(of: request))
+			return Self.response(request, status: 200, body: Self.localDeploymentJSON)
+		}
+		let client = try await makeClient()
+		let invalidRequests = [
+			NornLocalDeploymentRequest(action: "simulate", digest: Self.localDigest, revision: Self.localRevision, artifact: Self.localArtifact, target: "local-guest"),
+			NornLocalDeploymentRequest(action: "recover", digest: "sha256:ABC", revision: Self.localRevision, artifact: Self.localArtifact, target: "local-guest"),
+			NornLocalDeploymentRequest(action: "recover", digest: Self.localDigest, revision: Self.localRevision, artifact: Self.localArtifact, target: "production")
+		]
+
+		for request in invalidRequests {
+			do {
+				_ = try await client.performLocalDeployment(reviewID: Self.localReviewID, request: request, idempotencyKey: "attempt-1")
+				XCTFail("Expected invalid local deployment request")
+			} catch let error as NornClientError {
+				XCTAssertEqual(error, .invalidResponse)
+			}
+		}
+		XCTAssertNil(recorder.lastRequest)
+	}
+
+	func testLocalDeploymentRejectsMismatchedOrUnsafeResponse() async throws {
+		let invalidBodies = [
+			Self.localDeploymentJSON.replacingOccurrences(of: Self.localReviewID, with: String(repeating: "e", count: 32)),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"status\":\"ready\"", with: "\"status\":\"simulated\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"raw server error\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"observedAt\":\"\"", with: "\"observedAt\":\"2026-12-25T10:00:00-06:00\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"inventory_clock_skew\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"inventory_unavailable\""),
+			Self.localDeploymentJSON.replacingOccurrences(of: "\"reason\":\"\"", with: "\"reason\":\"admission_hold\"")
+		]
+
+		for body in invalidBodies {
+			NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+			do {
+				_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+				XCTFail("Expected invalid local deployment response")
+			} catch let error as NornClientError {
+				XCTAssertEqual(error, .invalidResponse)
+			}
+		}
+	}
+
+	func testLocalDeploymentPreservesContractHTTPStatuses() async throws {
+		for status in [404, 409, 503] {
+			NornURLProtocol.setHandler { request in
+				Self.response(request, status: status, body: "{\"error\":\"internal executor detail must not escape\"}")
+			}
+			do {
+				_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+				XCTFail("Expected HTTP \(status)")
+			} catch let error as NornClientError {
+				guard case let .http(actual, message, _) = error else { return XCTFail("Unexpected error: \(error)") }
+				XCTAssertEqual(actual, status)
+				XCTAssertFalse(message?.contains("internal executor detail") == true)
+			}
+		}
+	}
+
+	func testLocalDeploymentMapsMalformedJSONToFailClosedError() async throws {
+		NornURLProtocol.setHandler { request in
+			Self.response(request, status: 200, body: "{\"reviewId\":true}")
+		}
+
+		do {
+			_ = try await makeClient().localDeployment(reviewID: Self.localReviewID)
+			XCTFail("Expected malformed deployment response")
+		} catch let error as NornClientError {
+			XCTAssertEqual(error, .invalidResponse)
+		}
+	}
+
 	func testCompatibilityRuntimeObservabilityUsesLogsAndRestartRoutes() async throws {
 		let recorder = RequestRecorder()
 		NornURLProtocol.setHandler { request in
@@ -1208,6 +1699,254 @@ final class NornClientTests: XCTestCase {
         } catch NornClientError.invalidResponse {}
     }
 
+    func testFleetLifecycleReadsHistoricalWorkloadObservationWithoutEstablishingReadiness() async throws {
+        let (id, operation) = try workloadObservationOperation()
+        let body = String(decoding: try JSONSerialization.data(withJSONObject: operation, options: [.sortedKeys]), as: UTF8.self)
+        NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+
+        let record = try await makeClient().fleetLifecycleOperation(id: id)
+
+        XCTAssertEqual(record.workloadObservation?.observedAt, "2026-12-23T12:01:30.500Z")
+        XCTAssertEqual(record.workloadObservation?.planDigest, record.plan?.digest)
+        XCTAssertTrue(record.workloadObservation?.applicationRequestVerified == true)
+        XCTAssertFalse(record.workloadObservation?.currentReadinessEstablished ?? true)
+        XCTAssertFalse(record.workloadObservation?.authorizesApply ?? true)
+        XCTAssertFalse(record.workloadObservation?.releasesFence ?? true)
+    }
+
+    func testFleetLifecycleDistinguishesAbsentAndNullWorkloadObservationAtResponseLevel() async throws {
+        let (id, base) = try workloadObservationOperation()
+        let client = try await makeClient()
+
+        var absent = base
+        absent.removeValue(forKey: "workloadObservation")
+        let absentData = try JSONSerialization.data(withJSONObject: absent, options: [.sortedKeys])
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 200, body: String(decoding: absentData, as: UTF8.self))
+        }
+        let legacy = try await client.fleetLifecycleOperation(id: id)
+        XCTAssertNil(legacy.workloadObservation)
+
+        var explicitNull = base
+        explicitNull["workloadObservation"] = NSNull()
+        let nullData = try JSONSerialization.data(withJSONObject: explicitNull, options: [.sortedKeys])
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 200, body: String(decoding: nullData, as: UTF8.self))
+        }
+        do {
+            _ = try await client.fleetLifecycleOperation(id: id)
+            XCTFail("Explicit null workload observation was treated as absence")
+        } catch NornClientError.decoding {}
+    }
+
+    func testFleetLifecycleRejectsInvalidWorkloadObservationBindingsAndAuthorityClaims() async throws {
+        let (id, base) = try workloadObservationOperation()
+        let mutations: [(String, Any)] = [
+            ("schemaVersion", "norn.fleet-lifecycle-workload-observation/v2"),
+            ("operationId", "11234567-89ab-4cde-8123-456789abcdef"),
+            ("targetId", "tgt_" + String(repeating: "2", count: 64)),
+            ("planDigest", String(repeating: "b", count: 64)),
+            ("postStateSha256", String(repeating: "f", count: 64)),
+            ("terminalEvidenceSha256", String(repeating: "b", count: 64)),
+            ("contractSha256", String(repeating: "A", count: 64)),
+            ("observedAt", "2026-12-23T12:00:59Z"),
+            ("recordedAt", "2026-12-23T12:03:31Z"),
+            ("observedAt", "2026-12-23T12:01:30.5000000001Z"),
+            ("applicationRequestVerified", false),
+            ("currentReadinessEstablished", true),
+            ("authorizesApply", true),
+            ("releasesFence", true)
+        ]
+        let client = try await makeClient()
+        for (field, value) in mutations {
+            var operation = base
+            var observation = operation["workloadObservation"] as! [String: Any]
+            observation[field] = value
+            operation["workloadObservation"] = observation
+            let data = try JSONSerialization.data(withJSONObject: operation, options: [.sortedKeys])
+            NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: String(decoding: data, as: UTF8.self)) }
+            do {
+                _ = try await client.fleetLifecycleOperation(id: id)
+                XCTFail("Invalid workload observation field accepted: \(field)")
+            } catch NornClientError.invalidResponse {}
+        }
+    }
+
+    func testFleetLifecycleRejectsMalformedWorkloadObservationShapeAtResponseLevel() async throws {
+        let (id, base) = try workloadObservationOperation()
+        let client = try await makeClient()
+        for malformed in ["extra", "missing"] {
+            var operation = base
+            var observation = operation["workloadObservation"] as! [String: Any]
+            if malformed == "extra" {
+                observation["extra"] = false
+            } else {
+                observation.removeValue(forKey: "contractSha256")
+            }
+            operation["workloadObservation"] = observation
+            let data = try JSONSerialization.data(withJSONObject: operation, options: [.sortedKeys])
+            NornURLProtocol.setHandler { request in
+                Self.response(request, status: 200, body: String(decoding: data, as: UTF8.self))
+            }
+            do {
+                _ = try await client.fleetLifecycleOperation(id: id)
+                XCTFail("Malformed workload observation shape accepted: \(malformed)")
+            } catch NornClientError.decoding {}
+        }
+    }
+
+    func testFleetLifecycleWorkloadObservationFreshnessUsesExactNanosecondBoundary() async throws {
+        let (id, base) = try workloadObservationOperation()
+        let client = try await makeClient()
+
+        let boundaryData = try JSONSerialization.data(withJSONObject: base, options: [.sortedKeys])
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 200, body: String(decoding: boundaryData, as: UTF8.self))
+        }
+        _ = try await client.fleetLifecycleOperation(id: id)
+
+        var tooLate = base
+        var observation = tooLate["workloadObservation"] as! [String: Any]
+        observation["recordedAt"] = "2026-12-23T12:03:30.500000001Z"
+        tooLate["workloadObservation"] = observation
+        let tooLateData = try JSONSerialization.data(withJSONObject: tooLate, options: [.sortedKeys])
+        NornURLProtocol.setHandler { request in
+            Self.response(request, status: 200, body: String(decoding: tooLateData, as: UTF8.self))
+        }
+        do {
+            _ = try await client.fleetLifecycleOperation(id: id)
+            XCTFail("Observation recorded 120 seconds plus one nanosecond later was accepted")
+        } catch NornClientError.invalidResponse {}
+    }
+
+    private func denialFixture() throws -> (String, [String: Any], [String: Any], [String: Any]) {
+        var (id, operation) = try workloadObservationOperation()
+        for key in ["approvalReview", "effectStart", "admissionObservation", "scopedTerminalObservation", "workloadObservation"] {
+            operation.removeValue(forKey: key)
+        }
+        let selection = try XCTUnwrap(operation["approvalReviewSelection"] as? [String:Any])
+        let evidence: [String:Any] = [
+            "decision":"deny", "reviewRunId":200, "requestRunId":199, "sourceCommit":"source",
+            "challengeSha256":try XCTUnwrap(selection["challengeSha256"]), "repositoryId":1344250967,
+            "environmentId":24542354162, "reviewerId":3674118, "observedAt":"2026-12-23T12:00:01Z",
+            "transcriptSha256":String(repeating:"d", count:64),
+            "workflowSha256":"95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7"
+        ]
+        let denial: [String:Any] = [
+            "schemaVersion":"norn.fleet-lifecycle-approval-denial/v1", "operationId":id,
+            "targetId":try XCTUnwrap(operation["targetId"]), "recordedAt":"2026-12-23T12:00:02Z",
+            "authorizesApply":false, "releasesFence":false, "evidence":evidence
+        ]
+        return (id, operation, evidence, denial)
+    }
+
+    func testFleetLifecycleApprovalDenialIsTerminalAndBoundToSelection() async throws {
+        let (id, base, evidence, denial) = try denialFixture()
+        var operation = base
+        let client = try await makeClient()
+        for run in [200, 201] {
+            var changed = denial
+            changed["evidence"] = evidence.merging(["reviewRunId":run]) { _, new in new }
+            operation["approvalDenial"] = changed
+            let body = String(decoding: try JSONSerialization.data(withJSONObject: operation), as: UTF8.self)
+            NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+            do {
+                let record = try await client.fleetLifecycleOperation(id: id)
+                XCTAssertEqual(run, 200)
+                XCTAssertEqual(record.approvalDenial?.evidence.decision, "deny")
+            } catch NornClientError.invalidResponse { XCTAssertEqual(run, 201) }
+        }
+    }
+
+    func testFleetLifecycleDenialAttestationScope() async throws {
+        let (id, base, evidence, denial) = try denialFixture()
+        let backend = "contained://qualification/11111111-1111-4111-8111-111111111111"
+        typealias Target = NornFleetLifecycleRecord.ApprovalChallenge.Binding.Target
+        let target = Target(provider: "none", providerAccount: "isolated-loopback", stateBackend: backend)
+        let digest = String(repeating: "a", count: 64)
+        let signature = String(repeating: "b", count: 128)
+        let suffix = ".199." + digest + "." + signature
+        func decode(_ fields: [String: Any]) throws -> NornFleetLifecycleRecord.ApprovalDenial {
+            let data = try JSONSerialization.data(withJSONObject: denial.merging(fields) { _, new in new })
+            return try JSONDecoder().decode(NornFleetLifecycleRecord.ApprovalDenial.self, from: data)
+        }
+        XCTAssertThrowsError(try decode(["containedAttestation": NSNull()]))
+        XCTAssertThrowsError(try decode(["unexpected": true]))
+        XCTAssertThrowsError(try decode(["evidence": evidence.merging(["unexpected": true]) { _, new in new }]))
+        XCTAssertFalse(try decode([:]).matches(target))
+        for version in ["v1", "v2"] {
+            let receipt = try decode(["containedAttestation": version + suffix])
+            XCTAssertTrue(receipt.matches(target))
+            XCTAssertFalse(receipt.matches(Target(provider: "none", providerAccount: "other", stateBackend: backend)))
+            XCTAssertFalse(receipt.matches(Target(provider: "other", providerAccount: "isolated-loopback", stateBackend: backend)))
+            for invalid in ["contained://qualification/" + id, "s3://bucket/state",
+                            backend.replacingOccurrences(of: "-4111-", with: "-3111-")] {
+                XCTAssertFalse(receipt.matches(Target(provider: "none", providerAccount: "isolated-loopback", stateBackend: invalid)))
+            }
+        }
+        let valid = "v2" + suffix
+        let invalidProofs = ["", "v3" + suffix, valid + ".", valid.uppercased(), String(valid.dropLast()),
+                             valid.replacingOccurrences(of: "199", with: "0199"),
+                             valid.replacingOccurrences(of: "199", with: "201"),
+                             valid.replacingOccurrences(of: digest, with: String(repeating: "0", count: 64))]
+        for proof in invalidProofs {
+            XCTAssertFalse(try decode(["containedAttestation": proof]).matches(target))
+        }
+        var operation = base
+        operation["approvalDenial"] = denial.merging(["containedAttestation": valid]) { _, new in new }
+        let body = String(decoding: try JSONSerialization.data(withJSONObject: operation), as: UTF8.self)
+        NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: body) }
+        let client = try await makeClient()
+        do {
+            _ = try await client.fleetLifecycleOperation(id: id)
+            XCTFail("Generic targets must reject contained attestations")
+        } catch NornClientError.invalidResponse {}
+    }
+
+    private func workloadObservationOperation() throws -> (String, [String: Any]) {
+        let id = "01234567-89ab-4cde-8123-456789abcdef"
+        let target = "tgt_" + String(repeating: "1", count: 64)
+        let attempt = "11111111-1111-4111-8111-111111111111"
+        let planDigest = String(repeating: "a", count: 64)
+        let postState = String(repeating: "b", count: 64)
+        let terminalEvidence = String(repeating: "c", count: 64)
+        let plan: [String: Any] = [
+            "digest": planDigest, "account": "account", "sourceCommit": "source",
+            "databaseScopeSha256": String(repeating: "9", count: 64), "resourceReviewSha256": String(repeating: "8", count: 64),
+            "state": ["absent": true, "lineage": "", "serial": 0, "backendVersion": "", "snapshotSha256": ""]
+        ]
+        let binding: [String: Any] = [
+            "schemaVersion": "norn.fleet-lifecycle-approval-binding/v1", "operationId": id, "targetId": target,
+            "target": ["provider": "digitalocean", "providerAccount": "account", "stateBackend": "s3://bucket/state"],
+            "action": "install", "sourceCommit": "source", "planRunId": 123, "verificationAttemptId": attempt, "plan": plan
+        ]
+        let bindingData = try JSONSerialization.data(withJSONObject: binding, options: [.sortedKeys])
+        let bindingJSON = String(decoding: bindingData, as: UTF8.self)
+        let challenge = SHA256.hash(data: bindingData).map { String(format: "%02x", $0) }.joined()
+        let workload: [String: Any] = [
+            "schemaVersion": "norn.fleet-lifecycle-workload-observation/v1", "operationId": id, "targetId": target,
+            "planDigest": planDigest, "postStateSha256": postState, "terminalEvidenceSha256": terminalEvidence,
+            "contractSha256": String(repeating: "d", count: 64), "observationSha256": String(repeating: "e", count: 64),
+            "nonceSha256": String(repeating: "f", count: 64), "responseSha256": String(repeating: "0", count: 64),
+            "observedAt": "2026-12-23T12:01:30.500Z", "recordedAt": "2026-12-23T12:03:30.500Z",
+            "applicationRequestVerified": true, "currentReadinessEstablished": false, "authorizesApply": false, "releasesFence": false
+        ]
+        return (id, [
+            "schemaVersion": "norn.fleet-lifecycle-operation/v1", "id": id, "targetId": target, "action": "install",
+            "phase": "planned", "revision": 2, "sourceCommit": "source", "plan": plan,
+            "planSelection": ["schemaVersion": "norn.fleet-lifecycle-plan-selection/v1", "operationId": id, "targetId": target, "action": "install", "sourceCommit": "source", "planRunId": 123, "requestedBy": "operator", "requestedAt": "2026-12-23T11:59:00Z", "authorizesApply": false],
+            "planVerification": ["request": ["schemaVersion": "norn.fleet-lifecycle-plan-verification-request/v1", "operationId": id, "targetId": target, "planRunId": 123, "requestedBy": "operator", "requestedAt": "2026-12-23T11:59:01Z", "authorizesApply": false], "claim": ["schemaVersion": "norn.fleet-lifecycle-plan-verification-claim/v1", "operationId": id, "planRunId": 123, "attemptId": attempt, "generation": 1, "claimedBy": "verifier", "claimedAt": "2026-12-23T11:59:02Z", "authorizesApply": false], "status": "review_recorded", "authorizesApply": false],
+            "lifecyclePlanReview": ["schemaVersion": "norn.fleet-lifecycle-plan-review/v1", "reviewSha256": String(repeating: "8", count: 64), "action": "install", "planRunId": 123, "verificationAttemptId": attempt, "outcome": "no_changes", "resources": [], "outputs": [], "databaseAddresses": []],
+            "approvalChallenge": ["schemaVersion": "norn.fleet-lifecycle-approval-challenge/v1", "binding": binding, "bindingJson": bindingJSON, "bindingSha256": challenge, "requestedBy": "operator", "requestedAt": "2026-12-23T11:59:03Z", "requiresFreshStateVerification": true, "approved": false, "authorizesApply": false],
+            "approvalReviewSelection": ["schemaVersion": "norn.fleet-lifecycle-approval-review-selection/v1", "operationId": id, "targetId": target, "challengeSha256": challenge, "reviewRunId": 200, "replacesReviewRunId": 0, "requestedBy": "operator", "requestedAt": "2026-12-23T11:59:04Z", "authorizesApply": false],
+            "approvalReview": ["challengeSha256": challenge, "reviewRunId": 200, "githubRunUrl": "https://github.com/antiartificial/norn-fleet/actions/runs/200", "observedAt": "2026-12-23T12:00:00Z", "recordedAt": "2026-12-23T12:00:01Z", "requiresFreshStateVerification": true, "authorizesApply": false],
+            "admissionObservation": ["recordedAt": "2026-12-23T12:00:02Z", "journalAdmittedAt": "2026-12-23T12:00:02Z", "journalExpiresAt": "2026-12-23T12:10:00Z", "observedAt": "2026-12-23T12:00:02Z", "writerGeneration": 3, "backendFenceHeldAtObservation": true, "expired": false, "authorizesApply": false],
+            "effectStart": ["status": "scope_verified", "recordedAt": "2026-12-23T12:00:03Z", "fenceGeneration": 3, "authorityEpoch": 2, "preflightSha256": "abc"],
+            "scopedTerminalObservation": ["recordedAt": "2026-12-23T12:01:00Z", "postLineage": "lineage", "postSerial": 2, "postBackendVersionId": "v2", "postStateSha256": postState, "terminalEvidenceSha256": terminalEvidence, "workloadReadiness": "not_checked", "releasesFence": false],
+            "workloadObservation": workload
+        ])
+    }
+
     func testFleetLifecycleTerminalEvidenceIsCompleteOrLegacy() async throws {
         let id = "01234567-89ab-4cde-8123-456789abcdef"
         let first = String(repeating: "a", count: 64), second = String(repeating: "b", count: 64)
@@ -1332,6 +2071,13 @@ final class NornClientTests: XCTestCase {
         catch { XCTAssertEqual(recorder.requestCount, 1) }
     }
 
+    func testFleetLifecyclePlanLaunchRequiresCanonicalRunID() {
+        for text in ["", "0", "00123", "+1", " 123", "9007199254740992"] {
+            XCTAssertNil(LifecycleRunDraftKey.runID(text))
+        }
+        XCTAssertEqual(LifecycleRunDraftKey.runID("123"), 123)
+    }
+
     func testFleetLifecycleReadsUnconfirmedPlanLaunch() async throws {
         let id = "01234567-89ab-4cde-8123-456789abcdef"
         let attempt = "11111111-1111-4111-8111-111111111111"
@@ -1342,6 +2088,7 @@ final class NornClientTests: XCTestCase {
         }
         let client = try await makeClient()
         let record = try await client.fleetLifecycleOperation(id: id)
+        XCTAssertNil(LifecycleRunDraftKey(record, authority: "local", context: nil).reported)
         XCTAssertEqual(record.planLaunch?.status, "dispatch_unconfirmed")
         XCTAssertEqual(record.planLaunch?.claim?.attemptId, attempt)
         XCTAssertEqual(record.planLaunch?.authorizesApply, false)
@@ -1356,6 +2103,11 @@ final class NornClientTests: XCTestCase {
             """)
         }
         let record = try await makeClient().fleetLifecycleOperation(id: id)
+        let key = LifecycleRunDraftKey(record, authority: "local", context: nil)
+        XCTAssertEqual(key.reported, 123)
+        XCTAssertEqual(key.attempt, attempt)
+        XCTAssertNotEqual(key, LifecycleRunDraftKey(record, authority: "different", context: nil))
+        XCTAssertNil(record.planSelection)
         XCTAssertEqual(record.planLaunch?.report?.runId, 123)
         XCTAssertEqual(record.planLaunch?.report?.independentlyVerified, false)
     }
@@ -2550,6 +3302,321 @@ final class NornClientTests: XCTestCase {
         }
     }
 
+    // Explicit lab run only. Never use the saved application profile or vault.
+    func testSharedLocalExecutor() async throws {
+        guard let file = ProcessInfo.processInfo.environment["NORN_LAB_SESSION"] else {
+            throw XCTSkip("Requires the disposable shared launch fixture")
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: file))
+        let info = try JSONDecoder().decode([String: String].self, from: data)
+        let url = try XCTUnwrap(URL(string: info["url"] ?? ""))
+        guard url.scheme == "http", url.host == "127.0.0.1", url.port != nil else {
+            return XCTFail("Expected local test server")
+        }
+        let profile = NornServerProfile(name: "Disposable guest", baseURL: url)
+        let client = try NornClient(profile: profile, credentialVault: TestCredentialVault(token: try XCTUnwrap(info["token"])), session: URLSession(configuration: .ephemeral))
+        let caps = try await client.capabilities()
+        XCTAssertTrue(caps.features.contains("launch-executor-local-v1"))
+        XCTAssertEqual(caps.authenticatedPrincipal?.launchOperator, "author")
+        let id = try XCTUnwrap(info["candidate"])
+        let state = try await client.localDeployment(reviewID: id)
+        XCTAssertEqual(state.revision, info["candidateRevision"])
+        XCTAssertEqual(state.digest, info["candidateDigest"])
+		let stateDiagnostics = try XCTUnwrap(state.diagnostics)
+		XCTAssertTrue(["healthy", "unhealthy", "unknown", "idle"].contains(stateDiagnostics.health))
+		XCTAssertTrue(stateDiagnostics.checkedAt.hasSuffix("Z"))
+		XCTAssertTrue(["manual", "enabled", "paused", "unknown"].contains(stateDiagnostics.repair))
+		XCTAssertTrue(["none", "verified", "rollback", "attention", "blocked", "unhealthy", "repair-paused", "unavailable"].contains(stateDiagnostics.alert))
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "paused" {
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertEqual(stateDiagnostics.health, "unhealthy")
+            XCTAssertEqual(stateDiagnostics.alert, "unhealthy")
+            XCTAssertEqual(state.activeRevision, info["combinedRevision"])
+            return
+        }
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "paused-verified" {
+            XCTAssertEqual(state.status, "verified")
+            XCTAssertEqual(stateDiagnostics.health, "unhealthy")
+            XCTAssertEqual(state.activeRevision, state.revision)
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertFalse(state.canRecover)
+            return
+        }
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "repair-paused" {
+            XCTAssertEqual(state.status, "ready")
+            XCTAssertEqual(state.activeRevision, info["combinedRevision"])
+            XCTAssertEqual(stateDiagnostics.health, "healthy")
+            XCTAssertEqual(stateDiagnostics.repair, "paused")
+            XCTAssertEqual(stateDiagnostics.alert, "repair-paused")
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertFalse(state.canRecover)
+            return
+        }
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "interrupted" {
+            XCTAssertEqual(state.status, "attention")
+            XCTAssertTrue(state.canRecover)
+            XCTAssertFalse(state.canDeploy)
+            XCTAssertEqual(state.timeline?.first?.stage, "verifying")
+            XCTAssertEqual(state.activeRevision, info["combinedRevision"])
+            return
+        }
+        if ProcessInfo.processInfo.environment["NORN_LAB_VERIFY"] == "1" {
+            XCTAssertEqual(stateDiagnostics.health, "healthy")
+            XCTAssertEqual(stateDiagnostics.alert, "verified")
+            XCTAssertEqual(state.timeline?.first?.stage, "verified")
+            XCTAssertTrue(state.timeline?.contains(where: { $0.reason == "worker_canary_failed" }) == true)
+            if ProcessInfo.processInfo.environment["NORN_LAB_INTERRUPTED"] == "1" {
+                let startingIDs = state.timeline?.filter { $0.stage == "starting" }.map(\.operationId) ?? []
+                XCTAssertEqual(startingIDs.count, 3)
+                XCTAssertEqual(Set(startingIDs).count, 3)
+                let rolledBackReasons = state.timeline?.filter { $0.stage == "rolled-back" }.map(\.reason) ?? []
+                XCTAssertEqual(rolledBackReasons, ["interrupted_attempt", "worker_canary_failed"])
+            }
+            XCTAssertEqual(state.status, "verified")
+            XCTAssertEqual(state.activeRevision, state.revision)
+            XCTAssertFalse(state.canDeploy)
+            return
+        }
+        guard state.canDeploy, state.status == "ready", state.activeRevision == info["combinedRevision"],
+              state.revision == info["candidateRevision"], state.digest == info["candidateDigest"] else {
+            return XCTFail("Unexpected baseline or grant")
+        }
+        let request = NornLocalDeploymentRequest(action: "deploy", digest: state.digest, revision: state.revision, artifact: state.artifact, target: state.target)
+        let key = UUID().uuidString.lowercased()
+        let result = try await client.performLocalDeployment(reviewID: id, request: request, idempotencyKey: key)
+        XCTAssertEqual(result.status, "rolled-back")
+        XCTAssertEqual(result.reason, "worker_canary_failed")
+        XCTAssertEqual(result.activeRevision, info["combinedRevision"])
+		let resultDiagnostics = try XCTUnwrap(result.diagnostics)
+		XCTAssertEqual(resultDiagnostics.health, "healthy")
+		XCTAssertEqual(resultDiagnostics.repair, stateDiagnostics.repair)
+		XCTAssertEqual(resultDiagnostics.alert, "rollback")
+		XCTAssertTrue(resultDiagnostics.checkedAt.hasSuffix("Z"))
+        let replay = try await client.performLocalDeployment(reviewID: id, request: request, idempotencyKey: key)
+		let replayDiagnostics = try XCTUnwrap(replay.diagnostics)
+		XCTAssertEqual(replayDiagnostics.health, resultDiagnostics.health)
+		XCTAssertEqual(replayDiagnostics.repair, resultDiagnostics.repair)
+		XCTAssertEqual(replayDiagnostics.alert, resultDiagnostics.alert)
+		XCTAssertTrue(replayDiagnostics.checkedAt.hasSuffix("Z"))
+		var stableReplay = replay
+		stableReplay.diagnostics = nil
+		var stableResult = result
+		stableResult.diagnostics = nil
+		XCTAssertEqual(stableReplay, stableResult)
+    }
+
+    func testContainedLifecycleStartHistoryReadsExactHistoricalPrefix() async throws {
+        let (operation, id, challenge) = try approvedContainedOperation()
+        let body = containedStartHistoryJSON(id: id, challenge: challenge)
+        NornURLProtocol.setHandler { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/fleet/lifecycle/contained/operations/\(id)/start-history")
+            return Self.response(request, status: 200, body: body)
+        }
+
+        let history = try await makeClient().containedLifecycleStartHistory(operation: operation)
+        XCTAssertEqual(history.schemaVersion, NornContainedStartHistory.schema)
+        XCTAssertNotNil(history.start)
+        XCTAssertNil(history.observed)
+        XCTAssertFalse(history.authorizesApply)
+        XCTAssertFalse(history.releasesFence)
+    }
+
+    func testContainedLifecycleStartHistoryRejectsStaleDeniedAndNoncontiguousResults() async throws {
+        let (operation, id, challenge) = try approvedContainedOperation()
+        let valid = containedStartHistoryJSON(id: id, challenge: challenge)
+        for invalid in [
+            valid.replacingOccurrences(of: "11:02:00Z", with: "10:02:04Z"),
+            valid.replacingOccurrences(of: "contained://target", with: "contained://wrong"),
+            valid.replacingOccurrences(of: "\"operationId\":\"\(id)\"", with: "\"operationId\":\"stale\""),
+            valid.replacingOccurrences(of: "\"authorizesApply\":false", with: "\"authorizesApply\":true"),
+            valid.replacingOccurrences(of: "\"start\":", with: "\"extra\":false,\"start\":"),
+            valid.replacingOccurrences(of: ",\"start\":{\"gateway\"", with: ",\"observed\":{\"gateway\"")
+        ] {
+            NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: invalid) }
+            do { _ = try await makeClient().containedLifecycleStartHistory(operation: operation); XCTFail("invalid start history accepted") }
+            catch NornClientError.invalidResponse { }
+        }
+
+        let recorder = RequestRecorder()
+        let ineligible = try JSONDecoder().decode(
+            NornFleetLifecycleRecord.self,
+            from: Data(Self.approvedContainedOperationJSON(id: id, challenge: challenge).replacingOccurrences(of: "\"action\":\"install\"", with: "\"action\":\"change\"").utf8)
+        )
+        NornURLProtocol.setHandler { request in recorder.record(request, body: nil); return Self.response(request, status: 200, body: valid) }
+        do { _ = try await makeClient().containedLifecycleStartHistory(operation: ineligible); XCTFail("ineligible operation requested") }
+        catch NornClientError.invalidResponse { }
+        let approvedJSON = Self.approvedContainedOperationJSON(id: id, challenge: challenge)
+        let deniedJSON = String(approvedJSON.dropLast()) + """
+        ,"approvalDenial":{"schemaVersion":"norn.fleet-lifecycle-approval-denial/v1","operationId":"\(id)","targetId":"target","recordedAt":"2026-12-25T10:03:00Z","evidence":{"decision":"deny","challengeSha256":"\(challenge)","workflowSha256":"sha","sourceCommit":"source","transcriptSha256":"sha","observedAt":"2026-12-25T10:03:00Z","reviewRunId":42,"requestRunId":1,"repositoryId":1,"environmentId":1,"reviewerId":1},"authorizesApply":false,"releasesFence":false}}
+        """
+        let denied = try JSONDecoder().decode(NornFleetLifecycleRecord.self, from: Data(deniedJSON.utf8))
+        do { _ = try await makeClient().containedLifecycleStartHistory(operation: denied); XCTFail("denied operation requested") }
+        catch NornClientError.invalidResponse { }
+        XCTAssertEqual(recorder.requestCount, 0)
+    }
+
+    private func approvedContainedOperation() throws -> (NornFleetLifecycleRecord, String, String) {
+        let id = "01234567-89ab-4cde-8123-456789abcdef"
+        let challenge = String(repeating: "a", count: 64)
+        return (try JSONDecoder().decode(NornFleetLifecycleRecord.self, from: Data(Self.approvedContainedOperationJSON(id: id, challenge: challenge).utf8)), id, challenge)
+    }
+
+    private static func approvedContainedOperationJSON(id: String, challenge: String) -> String {
+        """
+        {"schemaVersion":"norn.fleet-lifecycle-operation/v1","id":"\(id)","targetId":"target","action":"install","phase":"executing","revision":2,"sourceCommit":"source","approvalChallenge":{"schemaVersion":"norn.fleet-lifecycle-approval-challenge/v1","binding":{"schemaVersion":"norn.fleet-lifecycle-approval-binding/v1","operationId":"\(id)","targetId":"target","target":{"provider":"none","providerAccount":"isolated-loopback","stateBackend":"contained://qualification/11111111-1111-4111-8111-111111111111"},"action":"install","sourceCommit":"source","planRunId":1,"verificationAttemptId":"22222222-2222-4222-8222-222222222222","plan":{"digest":"plan","account":"isolated-loopback","state":{"lineage":"contained","serial":1,"backendVersion":"v1"}}},"bindingJson":"{}","bindingSha256":"\(challenge)","requestedBy":"operator","requestedAt":"2026-12-25T10:00:00Z","requiresFreshStateVerification":true,"approved":true,"authorizesApply":false},"approvalReview":{"challengeSha256":"\(challenge)","reviewRunId":42,"githubRunUrl":"local-review://approval","observedAt":"2026-12-25T10:01:00Z","recordedAt":"2026-12-25T10:01:00Z","requiresFreshStateVerification":true,"authorizesApply":false}}
+        """
+    }
+
+    private func containedStartHistoryJSON(id: String, challenge: String) -> String {
+        let digest = String(repeating: "b", count: 64)
+        let grant = String(repeating: "c", count: 64)
+        func phase(_ schema: String, recordedAt: String) -> String {
+            """
+            {"gateway":{"grant":{"targetId":"target","operationId":"\(id)","generation":7,"holder":"local-operator","grantSha256":"\(grant)"},"revision":0,"admittedAt":"2026-12-25T10:02:00Z","expiresAt":"2026-12-25T11:02:00Z","observedAt":"2026-12-25T10:02:01Z","startedAt":"2026-12-25T10:02:02Z"},"grantSha256":"\(grant)","schemaVersion":"\(schema)","attempt":{"binding":{"operationId":"\(id)","targetId":"target","backend":"contained://target","stateBackend":"contained://qualification/11111111-1111-4111-8111-111111111111","sourceCommit":"source","planDigest":"plan","challengeSha256":"\(challenge)","reviewRunId":42,"fenceGeneration":9,"authorityEpoch":11},"invocationId":"invocation","executorId":"executor","gatewayGeneration":7,"gatewayHolder":"local-operator","preflightSha256":"\(digest)","gatewaySha256":"\(digest)","expiresAt":"2026-12-25T10:02:45Z"},"bindingSha256":"\(digest)","recordedAt":"\(recordedAt)","authorizesApply":false,"releasesFence":false}
+            """
+        }
+        return """
+        {"schemaVersion":"norn.contained-lifecycle-start-history/v1","operationId":"\(id)","admission":\(phase("norn.contained-lifecycle-admission/v1", recordedAt: "2026-12-25T10:02:00Z")),"start":\(phase("norn.contained-lifecycle-start/v1", recordedAt: "2026-12-25T10:02:02Z")),"authorizesApply":false,"releasesFence":false}
+        """
+    }
+
+    func testContainedLifecycleBotRequestReadsExactVerifiedShapeWithoutExposingSignature() async throws {
+        let id = "01234567-89ab-4cde-8123-456789abcdef"
+        let challenge = String(repeating: "a", count: 64)
+        let operationJSON = """
+        {"schemaVersion":"norn.fleet-lifecycle-operation/v1","id":"\(id)","targetId":"target","action":"install","phase":"planned","revision":1,"sourceCommit":"source","approvalChallenge":{"schemaVersion":"norn.fleet-lifecycle-approval-challenge/v1","binding":{"schemaVersion":"norn.fleet-lifecycle-approval-binding/v1","operationId":"\(id)","targetId":"target","target":{"provider":"none","providerAccount":"isolated-loopback","stateBackend":"contained://qualification/11111111-1111-4111-8111-111111111111"},"action":"install","sourceCommit":"source","planRunId":1,"verificationAttemptId":"22222222-2222-4222-8222-222222222222","plan":{"digest":"plan","account":"isolated-loopback","state":{"lineage":"contained","serial":1,"backendVersion":"v1"}}},"bindingJson":"{}","bindingSha256":"\(challenge)","requestedBy":"operator","requestedAt":"now","requiresFreshStateVerification":true,"approved":false,"authorizesApply":false}}
+        """
+        let operation = try JSONDecoder().decode(NornFleetLifecycleRecord.self, from: Data(operationJSON.utf8))
+        let body = """
+        {"operationId":"\(id)","targetId":"target","challengeSha256":"\(challenge)","requestRunId":42,"observedUnixMicros":1770000000000000,"signature":"\(String(repeating: "b", count: 128))"}
+        """
+        NornURLProtocol.setHandler { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/fleet/lifecycle/contained/operations/\(id)/bot-request")
+            return Self.response(request, status: 200, body: body)
+        }
+        let value = try await makeClient().containedLifecycleBotRequest(operation: operation)
+        XCTAssertEqual(value.requestRunId, 42)
+        XCTAssertEqual(value.observedUnixMicros, 1_770_000_000_000_000)
+    }
+
+    func testContainedLifecycleBotRequestRejectsChangedIdentityShapeAndIneligibleOperations() async throws {
+        let id = "01234567-89ab-4cde-8123-456789abcdef"
+        let challenge = String(repeating: "a", count: 64)
+        let template = """
+        {"schemaVersion":"norn.fleet-lifecycle-operation/v1","id":"\(id)","targetId":"target","action":"install","phase":"planned","revision":1,"sourceCommit":"source","approvalChallenge":{"schemaVersion":"norn.fleet-lifecycle-approval-challenge/v1","binding":{"schemaVersion":"norn.fleet-lifecycle-approval-binding/v1","operationId":"\(id)","targetId":"target","target":{"provider":"none","providerAccount":"isolated-loopback","stateBackend":"contained://qualification/11111111-1111-4111-8111-111111111111"},"action":"install","sourceCommit":"source","planRunId":1,"verificationAttemptId":"22222222-2222-4222-8222-222222222222","plan":{"digest":"plan","account":"isolated-loopback","state":{"lineage":"contained","serial":1,"backendVersion":"v1"}}},"bindingJson":"{}","bindingSha256":"\(challenge)","requestedBy":"operator","requestedAt":"now","requiresFreshStateVerification":true,"approved":false,"authorizesApply":false}}
+        """
+        let operation = try JSONDecoder().decode(NornFleetLifecycleRecord.self, from: Data(template.utf8))
+        let invalid = """
+        {"operationId":"\(id)","targetId":"different","challengeSha256":"\(challenge)","requestRunId":42,"observedUnixMicros":1,"signature":"\(String(repeating: "b", count: 128))","extra":false}
+        """
+        NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: invalid) }
+        do { _ = try await makeClient().containedLifecycleBotRequest(operation: operation); XCTFail("changed bot request accepted") }
+        catch NornClientError.invalidResponse { }
+
+        let extraOnly = invalid.replacingOccurrences(of: "different", with: "target")
+        NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: extraOnly) }
+        do { _ = try await makeClient().containedLifecycleBotRequest(operation: operation); XCTFail("unexpected field accepted") }
+        catch NornClientError.invalidResponse { }
+
+        let ineligible = try JSONDecoder().decode(NornFleetLifecycleRecord.self, from: Data(template.replacingOccurrences(of: "\"action\":\"install\"", with: "\"action\":\"change\"").utf8))
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in recorder.record(request, body: nil); return Self.response(request, status: 200, body: invalid) }
+        do { _ = try await makeClient().containedLifecycleBotRequest(operation: ineligible); XCTFail("ineligible operation requested") }
+        catch NornClientError.invalidResponse { }
+        XCTAssertEqual(recorder.requestCount, 0)
+    }
+
+    func testDisposableContainedHandoff() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let raw = env["NORN_TEST_HANDOFF_PORT"] else { throw XCTSkip("Requires a disposable local review installation") }
+        let port = try XCTUnwrap(UInt16(raw))
+        let id = try XCTUnwrap(env["NORN_TEST_HANDOFF_OPERATION"])
+        let phase = try XCTUnwrap(env["NORN_TEST_HANDOFF_PHASE"])
+        let file = try XCTUnwrap(env["NORN_TEST_HANDOFF_TOKEN_FILE"])
+        let token = try String(contentsOfFile: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 5
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = try NornClient(profile: NornServerProfile(name: "Disposable review", baseURL: url),
+                                    credentialVault: TestCredentialVault(token: token), session: session)
+        let caps = try await client.capabilities()
+        XCTAssertTrue(caps.features.contains("fleet-lifecycle-contained-bot-request-v1"))
+        let directory = try await client.fleetLifecycleDirectory(cursor: "")
+        let item = try XCTUnwrap(directory.items.first { $0.id == id })
+        let operation = try await client.fleetLifecycleOperation(id: item.id)
+        XCTAssertNil(operation.effectStart)
+        switch phase {
+        case "pending":
+            let receipt = try await client.containedLifecycleBotRequest(operation: operation)
+            XCTAssertEqual(receipt.operationId, id)
+            XCTAssertNil(operation.approvalReviewSelection)
+        case "history":
+            XCTAssertTrue(caps.features.contains("fleet-lifecycle-contained-start-history-v1"))
+            let history = try await client.containedLifecycleStartHistory(operation: operation)
+            XCTAssertNotNil(history.start)
+            XCTAssertNotNil(history.observed)
+            XCTAssertFalse(history.authorizesApply)
+            XCTAssertFalse(history.releasesFence)
+        case "approve":
+            XCTAssertNotNil(operation.approvalReview)
+            XCTAssertNil(operation.approvalDenial)
+        case "deny":
+            XCTAssertNotNil(operation.approvalDenial)
+            XCTAssertNil(operation.approvalReview)
+        default: XCTFail("Unexpected handoff state")
+        }
+    }
+
+    func testSharedApplicationObservation() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let rawPort = env["NORN_TEST_APP_PORT"] else {
+            throw XCTSkip("Requires a disposable local application observation")
+        }
+        let port = try XCTUnwrap(UInt16(rawPort))
+        let tokenFile = try XCTUnwrap(env["NORN_TEST_APP_TOKEN_FILE"])
+        let operationID = try XCTUnwrap(env["NORN_TEST_APP_OPERATION"])
+        let targetID = try XCTUnwrap(env["NORN_TEST_APP_TARGET"])
+        let responseDigest = try XCTUnwrap(env["NORN_TEST_APP_RESPONSE"])
+        let observedAt = try XCTUnwrap(env["NORN_TEST_APP_OBSERVED"])
+        let token = try String(contentsOfFile: tokenFile, encoding: .utf8)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
+        let config = URLSessionConfiguration.ephemeral
+        config.httpAdditionalHeaders = ["X-Norn-Fixture-Client": "mac"]
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 5
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = try NornClient(
+            profile: NornServerProfile(name: "Disposable application observation", baseURL: url),
+            credentialVault: TestCredentialVault(token: token),
+            session: session
+        )
+
+        let operation = try await client.fleetLifecycleOperation(id: operationID)
+        let observation = try XCTUnwrap(operation.workloadObservation)
+        XCTAssertEqual(operation.id, operationID)
+        XCTAssertEqual(operation.targetId, targetID)
+        XCTAssertTrue(["install", "change"].contains(operation.action))
+        XCTAssertEqual(observation.operationId, operationID)
+        XCTAssertEqual(observation.targetId, targetID)
+        XCTAssertEqual(observation.responseSha256, responseDigest)
+        XCTAssertEqual(observation.observedAt, observedAt)
+        XCTAssertTrue(observation.applicationRequestVerified)
+        XCTAssertFalse(observation.currentReadinessEstablished)
+        XCTAssertEqual(operation.scopedTerminalObservation?.workloadReadiness, "not_checked")
+        XCTAssertNil(operation.planVerification?.retry)
+        XCTAssertNil(operation.planVerification?.claimedRetry)
+        XCTAssertNil(operation.releasePreflightObservation)
+        XCTAssertNil(operation.handoffObservation)
+        XCTAssertFalse(observation.authorizesApply)
+        XCTAssertFalse(observation.releasesFence)
+    }
+
     private func makeClient() async throws -> NornClient {
         let profile = NornServerProfile(name: "Test server", baseURL: try XCTUnwrap(URL(string: "https://norn.example")))
         return try NornClient(profile: profile, credentialVault: TestCredentialVault(token: "scoped-test-token"), session: makeSession())
@@ -2582,9 +3649,23 @@ final class NornClientTests: XCTestCase {
         """
     }
 
+    private static func launchReceiptJSON(status: String, reviewID: String = "review-1") -> String {
+        """
+        {"reviewId":"\(reviewID)","digest":"sha256:abc","status":"\(status)","requester":"operator-1","decider":"admin-1","updatedAt":"2026-12-24T18:30:00Z"}
+        """
+    }
+
     private static let serviceManifestJSON = """
     {"version":1,"generatedAt":"2026-09-18T12:00:00Z","networkMode":"tailnet","services":[{"name":"norn-ha-toy-web","app":"norn-ha-toy","process":"web","type":"web","status":"passing","reachability":{"endpointScope":"tailnet","instanceScope":"private","exposure":"internal","routable":true}}]}
     """
+
+	private static let localReviewID = String(repeating: "a", count: 32)
+	private static let localDigest = "sha256:\(String(repeating: "b", count: 64))"
+	private static let localRevision = String(repeating: "c", count: 40)
+	private static let localArtifact = "sha256:\(String(repeating: "d", count: 64))"
+	private static let localDeploymentJSON = """
+	{"reviewId":"\(localReviewID)","digest":"\(localDigest)","revision":"\(localRevision)","artifact":"\(localArtifact)","target":"local-guest","status":"ready","operationId":"local-operation-1","activeRevision":"","observedAt":"","reason":"","canDeploy":true,"canRecover":false}
+	"""
 }
 
 private actor TestCredentialVault: NornCredentialVault {
