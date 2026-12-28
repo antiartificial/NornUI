@@ -3576,3 +3576,9 @@ final class NornAppModel {
         fleetTask = nil
     }
 }
+
+#if DEBUG && NORN_MANUAL
+extension NornMutationContext {
+    static func lab(_ id: UUID) -> Self { Self(profileID: id, connectionGeneration: 1) }
+}
+#endif
