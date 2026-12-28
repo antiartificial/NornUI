@@ -1,7 +1,9 @@
 import Foundation
 import SwiftUI
 
+#if !NORN_MANUAL
 @main
+#endif
 struct NornUIApp: App {
     private let credentialVault: KeychainCredentialVault
     private let deviceIdentityVault: KeychainDeviceIdentityVault

@@ -438,7 +438,11 @@ struct LocalDeploymentView: View {
         case "inventory_unavailable":
             return "Guest inventory is unavailable. Restore inventory access, then refresh status before deploying."
         case "review_recheck_required":
+            #if DEBUG && NORN_MANUAL
+            return "Refresh Status checks the guest again without deploying. If still blocked, check inventory and review evidence."
+            #else
             return "The review no longer passes preflight. Refresh the evidence and review the deployment again."
+            #endif
         case "admission_hold":
             return "An admission hold blocks deployment. Resolve the hold, then refresh status."
         default:
