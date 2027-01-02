@@ -1454,6 +1454,38 @@ actor NornClient: NornClientProtocol {
                                body: JSONEncoder().encode(Payload(group: process, count: count)))
     }
 
+	func fetchSecretStatus(appID: String) async throws -> NornSecretStatus {
+		let value = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw NornClientError.invalidResponse }
+		return try await get("api/v1/apps/\(value.pathComponentEncoded)/secrets/status")
+	}
+
+	func updateSecrets(appID: String, values: [String: String]) async throws {
+		let value = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty,
+			  !values.isEmpty,
+			  values.keys.allSatisfy(NornSecretEnvParser.isValidKey) else {
+			throw NornClientError.invalidResponse
+		}
+		try await performEmpty(
+			path: "api/v1/apps/\(value.pathComponentEncoded)/secrets",
+			method: "PUT",
+			body: try Self.encoder.encode(values)
+		)
+	}
+
+	func deleteSecret(appID: String, key: String) async throws {
+		let appValue = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+		let keyValue = key.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !appValue.isEmpty, NornSecretEnvParser.isValidKey(keyValue) else {
+			throw NornClientError.invalidResponse
+		}
+		try await performEmpty(
+			path: "api/v1/apps/\(appValue.pathComponentEncoded)/secrets/\(keyValue.pathComponentEncoded)",
+			method: "DELETE"
+		)
+	}
+
 	func appSnapshots(app: String) async throws -> [NornAppSnapshot] {
 		try await get("api/v1/apps/\(app.pathComponentEncoded)/snapshots")
 	}

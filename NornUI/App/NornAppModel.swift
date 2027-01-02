@@ -328,6 +328,7 @@ final class NornAppModel {
     /// The mutation-audit log is a privileged read; the server requires the admin scope.
     var canReadAudit: Bool { hasScope("admin") && !isFleetAuthorityOnly }
     var canWriteRuntime: Bool { hasScope("api:write") && !isFleetAuthorityOnly }
+    var canExecShell: Bool { hasScope("apps:exec") && !isFleetAuthorityOnly }
     var canRunPlatformMaintenance: Bool { hasScope("platform:operate") && !isFleetAuthorityOnly }
     var canRunHostAssurance: Bool { hasScope("host:operate") && !isFleetAuthorityOnly }
     var canManageApps: Bool { canWriteRuntime && appCreationSupported }
@@ -574,6 +575,39 @@ final class NornAppModel {
 		let canonical = ([profile, app, kind] + values).joined(separator: "\u{1f}")
 		let digest = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
 		return ("release:\(profile):\(app):\(kind)", digest)
+	}
+
+	func fetchSecretStatus(appID: String) async throws -> NornSecretStatus {
+		if isFixtureMode {
+			return NornFixtures.secretStatus(for: appID)
+		}
+		guard let client, canReadRuntime else { throw NornClientError.missingCredential }
+		let generation = connectionGeneration; let profileID = selectedProfileID
+		let status = try await client.fetchSecretStatus(appID: appID)
+		guard isCurrentConnection(generation: generation, profileID: profileID) else {
+			throw CancellationError()
+		}
+		return status
+	}
+
+	func updateSecrets(appID: String, values: [String: String], context: NornMutationContext) async throws {
+		guard let client, isValidMutationContext(context, permits: canWriteRuntime) else {
+			throw NornClientError.invalidResponse
+		}
+		try await client.updateSecrets(appID: appID, values: values)
+		guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else {
+			throw CancellationError()
+		}
+	}
+
+	func deleteSecret(appID: String, key: String, context: NornMutationContext) async throws {
+		guard let client, isValidMutationContext(context, permits: canWriteRuntime) else {
+			throw NornClientError.invalidResponse
+		}
+		try await client.deleteSecret(appID: appID, key: key)
+		guard isCurrentConnection(generation: context.connectionGeneration, profileID: context.profileID) else {
+			throw CancellationError()
+		}
 	}
 
 	func appSnapshots(app: String) async -> [NornAppSnapshot]? {

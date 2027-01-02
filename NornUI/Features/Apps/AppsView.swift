@@ -31,6 +31,12 @@ struct AppsView: View {
     var isScalingRuntime = false
     var runtimeFeedback: String? = nil
     var onScaleRuntime: (String, [NornRuntimeScaleTarget], NornMutationContext) async -> Void = { _, _, _ in }
+    var canManageSecrets = false
+    var onLoadSecretStatus: (String) async throws -> NornSecretStatus = { _ in throw NornClientError.invalidResponse }
+    var onUpdateSecrets: (String, [String: String], NornMutationContext) async throws -> Void = { _, _, _ in throw NornClientError.invalidResponse }
+    var onDeleteSecret: (String, String, NornMutationContext) async throws -> Void = { _, _, _ in throw NornClientError.invalidResponse }
+    var canExecShell = false
+    var serverURL: URL? = nil
 	var profileID: UUID? = nil
 	var isRecoveryConnected = false
     var onCreate: () -> Void = {}
@@ -129,6 +135,12 @@ struct AppsView: View {
                     isScalingRuntime: isScalingRuntime,
                     runtimeFeedback: runtimeFeedback,
                     onScaleRuntime: onScaleRuntime,
+                    canManageSecrets: canManageSecrets,
+                    onLoadSecretStatus: onLoadSecretStatus,
+                    onUpdateSecrets: onUpdateSecrets,
+                    onDeleteSecret: onDeleteSecret,
+                    canExecShell: canExecShell,
+                    serverURL: serverURL,
 					profileID: profileID,
 					isConnected: isRecoveryConnected,
                     onLoadSnapshots: onLoadSnapshots,
@@ -991,6 +1003,12 @@ private struct AppRecoveryInspector: View {
     let isScalingRuntime: Bool
     let runtimeFeedback: String?
     let onScaleRuntime: (String, [NornRuntimeScaleTarget], NornMutationContext) async -> Void
+    let canManageSecrets: Bool
+    let onLoadSecretStatus: (String) async throws -> NornSecretStatus
+    let onUpdateSecrets: (String, [String: String], NornMutationContext) async throws -> Void
+    let onDeleteSecret: (String, String, NornMutationContext) async throws -> Void
+    let canExecShell: Bool
+    let serverURL: URL?
 	let profileID: UUID?
 	let isConnected: Bool
 	let onLoadSnapshots: (String) async -> [NornAppSnapshot]?
@@ -1031,6 +1049,25 @@ private struct AppRecoveryInspector: View {
                     await onScaleRuntime(app.spec.name, targets, context)
                 }
                 .id("\(profileID?.uuidString ?? "offline")/\(app.id)")
+                Divider()
+                AppSecretsControls(
+                    app: app,
+                    profileID: profileID,
+                    isConnected: isConnected,
+                    canManage: canManageSecrets,
+                    issueMutationContext: issueMutationContext,
+                    onLoadStatus: onLoadSecretStatus,
+                    onUpdateSecrets: onUpdateSecrets,
+                    onDeleteSecret: onDeleteSecret
+                )
+                .id("secrets/\(profileID?.uuidString ?? "offline")/\(app.id)")
+                Divider()
+                AppShellControls(
+                    app: app,
+                    canExec: canExecShell,
+                    serverURL: serverURL
+                )
+                .id("shell/\(profileID?.uuidString ?? "offline")/\(app.id)")
                 Divider()
 				if !isSupported {
 					ContentUnavailableView("Recovery Contract Unavailable", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", description: Text("Upgrade this Norn server to use durable snapshots, migrations, and rollback receipts."))

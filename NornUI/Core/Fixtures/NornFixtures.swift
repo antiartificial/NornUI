@@ -94,6 +94,18 @@ enum NornFixtures {
 		NornAppSnapshot(filename: "mail_mcp_release_20260812T140000.dump", database: "mail_mcp", timestamp: "20260812T140000", createdAt: now.addingTimeInterval(-1_126_800), size: 15_600_000),
 	]
 
+	static func secretStatus(for appID: String) -> NornSecretStatus {
+		NornSecretStatus(
+			app: appID,
+			declared: ["DATABASE_URL", "OPENAI_API_KEY", "SESSION_SECRET"],
+			encrypted: ["DATABASE_URL", "SESSION_SECRET"],
+			missingEncrypted: ["OPENAI_API_KEY"],
+			encryptedUndeclared: [],
+			plainEnvWarnings: [],
+			ok: false
+		)
+	}
+
     static let hostMetrics = NornHostMetrics(
         schemaVersion: "norn.host-metrics/v1",
         observedAt: now,
