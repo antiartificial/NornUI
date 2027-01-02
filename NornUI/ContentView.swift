@@ -234,6 +234,18 @@ struct ContentView: View {
                 onScaleRuntime: { app, targets, context in
                     await appModel.scaleAppRuntime(app: app, targets: targets, context: context)
                 },
+                canManageSecrets: appModel.canWriteRuntime,
+                onLoadSecretStatus: { appID in
+                    try await appModel.fetchSecretStatus(appID: appID)
+                },
+                onUpdateSecrets: { appID, values, context in
+                    try await appModel.updateSecrets(appID: appID, values: values, context: context)
+                },
+                onDeleteSecret: { appID, key, context in
+                    try await appModel.deleteSecret(appID: appID, key: key, context: context)
+                },
+                canExecShell: appModel.canExecShell,
+                serverURL: appModel.selectedProfile?.baseURL,
 				profileID: appModel.selectedProfileID,
 				isRecoveryConnected: appModel.canReadRuntime,
 				onCreate: { appModel.beginCreatingApp() },

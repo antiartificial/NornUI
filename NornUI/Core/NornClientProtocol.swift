@@ -231,6 +231,9 @@ nonisolated protocol NornClientProtocol: Sendable {
 	/// and does not create a durable operation receipt.
 	func restartApp(app: String) async throws
     func scaleApp(app: String, process: String, count: Int) async throws
+	func fetchSecretStatus(appID: String) async throws -> NornSecretStatus
+	func updateSecrets(appID: String, values: [String: String]) async throws
+	func deleteSecret(appID: String, key: String) async throws
 	func appSnapshots(app: String) async throws -> [NornAppSnapshot]
 	func queueAppOperation(_ request: NornAppOperationRequest, idempotencyKey: String) async throws -> NornOperation
     func queue(_ request: NornMaintenanceRequest, idempotencyKey: String) async throws -> NornOperation
@@ -330,6 +333,9 @@ extension NornClientProtocol {
 	func appLogs(app: String) async throws -> String { throw NornClientError.invalidResponse }
 	func restartApp(app: String) async throws { throw NornClientError.invalidResponse }
     func scaleApp(app: String, process: String, count: Int) async throws { throw NornClientError.invalidResponse }
+	func fetchSecretStatus(appID: String) async throws -> NornSecretStatus { throw NornClientError.invalidResponse }
+	func updateSecrets(appID: String, values: [String: String]) async throws { throw NornClientError.invalidResponse }
+	func deleteSecret(appID: String, key: String) async throws { throw NornClientError.invalidResponse }
 	func appSnapshots(app: String) async throws -> [NornAppSnapshot] { [] }
 	func queueAppOperation(_ request: NornAppOperationRequest, idempotencyKey: String) async throws -> NornOperation { throw NornClientError.invalidResponse }
 	func eventStreamInfo() async throws -> NornEventStreamInfo { throw NornClientError.invalidResponse }

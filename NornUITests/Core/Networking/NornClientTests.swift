@@ -10,6 +10,39 @@ final class NornClientTests: XCTestCase {
         super.tearDown()
     }
 
+    func testSecretStatusUpdateAndDeleteUseExpectedRoutes() async throws {
+        let recorder = RequestRecorder()
+        NornURLProtocol.setHandler { request in
+            recorder.record(request, body: NornURLProtocol.body(of: request))
+            switch request.httpMethod {
+            case "GET":
+                return Self.response(request, status: 200, body: "{\"app\":\"mail-mcp\",\"declared\":[\"API_KEY\"],\"encrypted\":null,\"missingEncrypted\":[\"API_KEY\"],\"encryptedUndeclared\":null,\"plainEnvWarnings\":null,\"ok\":false}")
+            case "PUT", "DELETE":
+                return Self.response(request, status: 200, body: "{}")
+            default:
+                return Self.response(request, status: 405, body: "{}")
+            }
+        }
+        let client = try await makeClient()
+
+        let status = try await client.fetchSecretStatus(appID: "mail-mcp")
+        XCTAssertEqual(status.app, "mail-mcp")
+        XCTAssertEqual(status.encrypted, [])
+        XCTAssertEqual(status.missingEncrypted, ["API_KEY"])
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/apps/mail-mcp/secrets/status")
+
+        try await client.updateSecrets(appID: "mail-mcp", values: ["API_KEY": "sk-123"])
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "PUT")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/apps/mail-mcp/secrets")
+        let body = try JSONDecoder().decode([String: String].self, from: try XCTUnwrap(recorder.lastBody))
+        XCTAssertEqual(body, ["API_KEY": "sk-123"])
+
+        try await client.deleteSecret(appID: "mail-mcp", key: "API_KEY")
+        XCTAssertEqual(recorder.lastRequest?.httpMethod, "DELETE")
+        XCTAssertEqual(recorder.lastRequest?.url?.path, "/api/v1/apps/mail-mcp/secrets/API_KEY")
+    }
+
     func testDraftRevisionPollReadsHistoricalAndRejectsAuthorizingEvidence() async throws {
         let raw = "{\"report\":null,\"recency\":\"never_recorded\",\"readiness\":\"not_checked\",\"authorizesPlan\":false,\"authorizesApply\":false,\"releasesFence\":false}"
         NornURLProtocol.setHandler { request in Self.response(request, status: 200, body: raw) }
